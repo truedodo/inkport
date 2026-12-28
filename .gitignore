@@ -4,3 +4,5 @@ __pycache__/
 *.pdf
 *.png
 Ink Notes Exporter.app/
+
+.DS_Store

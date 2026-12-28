@@ -1,6 +1,85 @@
 import AppKit
 import PencilKit
 import ImageIO
+import PDFKit
+
+func verifySelectableText(_ root: URL) throws {
+    let lines = (1...125).map { "Lecture \($0)" }
+    var input = DrawingInput(path: "", kind: "text", width: 768, height: 0)
+    input.text = lines.joined(separator: "\n")
+    var options = ExportOptions()
+    options.paper = "letter"
+    options.header = false
+    let request = RenderRequest(snapshotRoot: root.path, title: "Typed notes", drawings: [input], options: options)
+    let output = root.appendingPathComponent("selectable-text.pdf")
+    let report = try renderPDF(request, output: output.path)
+    let document = PDFDocument(url: output)!
+    precondition(report.pages > 1 && document.pageCount == report.pages)
+    precondition(report.textCharacters == input.text!.count)
+    let words = (0..<document.pageCount).flatMap { index in
+        let text = document.page(at: index)!.string!
+        return text.split(whereSeparator: \.isWhitespace).map(String.init)
+    }
+    precondition(words == lines.flatMap { $0.components(separatedBy: " ") },
+                 "Each typed line must be selectable exactly once and in order across pages")
+}
+
+func verifyPortraitColors(_ output: URL) {
+    let page = CGPDFDocument(output as CFURL)!.page(at: 1)!
+    let size = page.getBoxRect(.mediaBox).size
+    let width = Int(size.width), height = Int(size.height)
+    precondition(height > width)
+    let bitmap = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                           space: CGColorSpaceCreateDeviceRGB(),
+                           bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)!
+    bitmap.drawPDFPage(page)
+    let pixels = bitmap.data!.assumingMemoryBound(to: UInt8.self)
+    let top = ((height / 4) * width + width / 2) * 4
+    let bottom = ((height * 3 / 4) * width + width / 2) * 4
+    precondition(pixels[top] > 200 && pixels[bottom + 2] > 200, "Clockwise rotation should put red above blue")
+}
+
+func verifyEmbeddedMedia(_ root: URL) throws {
+    let bitmap = CGContext(data: nil, width: 640, height: 320, bitsPerComponent: 8, bytesPerRow: 0,
+                           space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    bitmap.setFillColor(NSColor.red.cgColor)
+    bitmap.fill(CGRect(x: 0, y: 0, width: 320, height: 320))
+    bitmap.setFillColor(NSColor.blue.cgColor)
+    bitmap.fill(CGRect(x: 320, y: 0, width: 320, height: 320))
+    var options = ExportOptions()
+    options.header = false
+    for orientation in [1, 6] {
+        let file = root.appendingPathComponent("photo-\(orientation).jpg")
+        let destination = CGImageDestinationCreateWithURL(file as CFURL, "public.jpeg" as CFString, 1, nil)!
+        CGImageDestinationAddImage(destination, bitmap.makeImage()!, [kCGImagePropertyOrientation: orientation] as CFDictionary)
+        precondition(CGImageDestinationFinalize(destination))
+        let image = DrawingInput(path: file.path, kind: "image", width: 768, height: 0)
+        let request = RenderRequest(snapshotRoot: root.path, title: "Photo", drawings: [image], options: options)
+        let output = root.appendingPathComponent("photo-\(orientation).pdf")
+        let report = try renderPDF(request, output: output.path)
+        precondition(report.pages == 1 && report.images == 1)
+        let document = PDFDocument(url: output)!
+        let page = document.page(at: 0)!
+        let size = page.bounds(for: .mediaBox).size
+        if orientation == 1 {
+            let jpeg = try Data(contentsOf: file)
+            let pdf = try Data(contentsOf: output)
+            precondition(pdf.range(of: jpeg) != nil, "The PDF should contain the original JPEG stream")
+            page.rotation = 90
+            let rotated = root.appendingPathComponent("rotated.pdf")
+            precondition(document.write(to: rotated))
+            let input = DrawingInput(path: rotated.path, kind: "pdf", width: 768, height: 0)
+            let bounds = try preparePDF(input)[0].bounds
+            precondition(abs(bounds.width / bounds.height - size.height / size.width) < 0.001)
+            let portrait = root.appendingPathComponent("portrait.pdf")
+            let embedded = RenderRequest(snapshotRoot: root.path, title: "Rotated PDF", drawings: [input], options: options)
+            _ = try renderPDF(embedded, output: portrait.path)
+            verifyPortraitColors(portrait)
+        } else {
+            verifyPortraitColors(output)
+        }
+    }
+}
 
 func point(_ x:CGFloat,_ y:CGFloat,_ width:CGFloat,_ time:Double=0)->PKStrokePoint {
     PKStrokePoint(location:CGPoint(x:x,y:y),timeOffset:time,size:CGSize(width:width,height:width),opacity:1,force:1,azimuth:0,altitude:CGFloat.pi/2)
@@ -131,6 +210,8 @@ func verifyFlowPagination(_ root:URL,shortInk:DrawingInput) throws {
         try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
         try Data().write(to:root.appendingPathComponent(".ink-export-snapshot"))
         try verifyDarkColors(root)
+        try verifySelectableText(root)
+        try verifyEmbeddedMedia(root)
         // A red taper, neutral line, blue masked line with an erased center,
         // transformed yellow stroke, and a single-point white dot.
         let mask=NSBezierPath(rect:CGRect(x:50,y:180,width:95,height:60))
@@ -188,7 +269,7 @@ func verifyFlowPagination(_ root:URL,shortInk:DrawingInput) throws {
         let visible=strokeVisibleRanges(strokes[2])
         precondition(visible==2,"An erased center must remain split into two visible ranges")
         let d=InkDrawing(shapes:prepared.shapes,bounds:prepared.bounds)
-        let split=pageBreak(175,lower:0,drawing:d)
+        let split=PageBreaks(d).cut(175,lower:0)
         precondition(split>145 && split<180,"Page break should choose a gap between lines")
         var error:NSError?
         precondition(InkReadPaper("/not-a-snapshot","/tmp",&error)==nil && error != nil)

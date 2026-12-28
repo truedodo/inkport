@@ -104,9 +104,55 @@ class ExportTests(unittest.TestCase):
             raw.write_bytes(source.read_bytes())
             Path(str(raw) + "-wal").write_bytes(Path(str(source) + "-wal").read_bytes())
             exporter.snapshot_db(raw, Path(d) / "copy.sqlite")
+            self.assertFalse(Path(str(raw) + "-shm").exists())
             with sqlite3.connect(Path(d) / "copy.sqlite") as copied:
                 self.assertEqual(copied.execute("SELECT v FROM t").fetchone(), (42,))
             c.close()
+
+    def test_inventory_pins_wal_snapshot_and_releases_before_render(self):
+        with tempfile.TemporaryDirectory() as d:
+            store = Path(d)
+            root = store / "snapshot"
+            root.mkdir()
+            with sqlite3.connect(store / "NoteStore.sqlite") as writer:
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.execute("CREATE TABLE t(v)")
+                writer.execute("INSERT INTO t VALUES(1)")
+                writer.commit()
+                with exporter.open_inventory(store, root) as reader:
+                    writer.execute("UPDATE t SET v=2")
+                    writer.commit()
+                    self.assertEqual(reader.execute("SELECT v FROM t").fetchone()[0], 1)
+                    with self.assertRaises(sqlite3.OperationalError):
+                        reader.execute("DELETE FROM t")
+                    exporter.collect_assets(reader, [], root)
+                    self.assertFalse(reader.in_transaction)
+                    self.assertEqual(reader.execute("SELECT v FROM t").fetchone()[0], 2)
+                self.assertFalse((root / "NoteStore.sqlite").exists())
+            writer.close()
+
+    def test_inventory_does_not_create_missing_wal_sidecars(self):
+        with tempfile.TemporaryDirectory() as d:
+            store = Path(d)
+            root = store / "snapshot"
+            root.mkdir()
+            source = store / "NoteStore.sqlite"
+            writer = sqlite3.connect(source)
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("CREATE TABLE t(v)")
+            writer.execute("INSERT INTO t VALUES(42)")
+            writer.commit()
+            writer.close()
+            before = set(store.iterdir())
+            with exporter.open_inventory(store, root) as reader:
+                self.assertEqual(reader.execute("SELECT v FROM t").fetchone()[0], 42)
+            self.assertEqual(set(store.iterdir()), before)
+
+    def test_missing_store_reports_notes_access_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaisesRegex(RuntimeError, "^Cannot read Apple Notes"):
+                with exporter.open_inventory(Path(d), Path(d)):
+                    self.fail("Missing Notes database opened")
 
     def test_truncated_body_is_rejected(self):
         with self.assertRaises((ValueError, EOFError, OSError)):
@@ -180,6 +226,7 @@ class BulkExportTests(unittest.TestCase):
 
     def merge(self, args, root, request, filename, command):
         self.assertEqual(command, "--merge")
+        self.assertEqual(request["pages"], len(request["pdfs"]))
         generated = root / filename
         generated.write_bytes(b"combined PDF")
         return {"pages": len(request["pdfs"])}, generated
@@ -205,6 +252,23 @@ class BulkExportTests(unittest.TestCase):
             self.assertEqual(len(merge.call_args.args[2]["pdfs"]), 3)
             self.assertFalse([p for p in root.glob("note-*") if p.is_dir()])
             self.assertFalse((root / "Export report.json").exists())
+
+    def test_folder_parts_keep_manifest_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            notes = self.notes()[:3]
+            def native(args, work, request, filename="rendered.pdf", command="--render"):
+                if command == "--merge":
+                    self.assertEqual([Path(p).read_text() for p in request["pdfs"]],
+                                     [n["title"] for n in exporter.sorted_notes(notes)])
+                    return self.merge(args, work, request, filename, command)
+                self.assertTrue(request["folderPart"])
+                generated = work / filename
+                generated.write_text(request["title"])
+                return {"pages": 1, "strokes": 0, "warnings": []}, generated
+            with mock.patch.object(exporter, "inventory", return_value=notes), \
+                    mock.patch.object(exporter, "native_job", side_effect=native):
+                exporter.export_folder(self.args(root), root, None)
 
     def test_failed_note_does_not_publish_partial_or_replace_pdf(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -291,6 +355,71 @@ class BulkExportTests(unittest.TestCase):
 
 
 class MixedContentTests(unittest.TestCase):
+    def test_summary_preserves_text_and_markers_without_style_spans(self):
+        style = field(2, vi(8) + vi(102)) + field(3, field(1, b"Menlo"))
+        blob = mixed_body([("First🙂\r\nSecond\n", style, None),
+                           ("\ufffc", b"", ("image", "public.png")),
+                           ("\nAfter\n", b"", None)])
+        full = exporter.body_blocks(blob)
+        self.assertEqual(full[0]["spans"][0]["fontName"], "Menlo")
+        self.assertEqual(full[0]["text"], "1. First🙂\r\n2. Second")
+        for block in full:
+            if block["kind"] == "text":
+                block["spans"] = []
+        self.assertEqual(exporter.body_blocks(blob, summary=True), full)
+
+    def test_targeted_inventory_and_staged_classic_media(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = root / "store"
+            image = store / "Media/image-id/gen/file.png"
+            image.parent.mkdir(parents=True)
+            image.write_bytes(b"original image")
+            connection = sqlite3.connect(":memory:")
+            self.addCleanup(connection.close)
+            connection.row_factory = sqlite3.Row
+            connection.executescript("""
+                CREATE TABLE Z_PRIMARYKEY(Z_ENT,Z_NAME);
+                INSERT INTO Z_PRIMARYKEY VALUES(1,'ICNote');
+                CREATE TABLE ZICCLOUDSYNCINGOBJECT(
+                    Z_PK INTEGER PRIMARY KEY,Z_ENT,ZIDENTIFIER,ZTYPEUTI,ZNOTE,ZFOLDER INTEGER,
+                    ZTITLE1,ZTITLE2,ZPARENT,ZMEDIA,ZFILENAME,ZGENERATION,ZMERGEABLEDATA1,ZMERGEABLEDATA
+                );
+                CREATE TABLE ZICNOTEDATA(ZNOTE,ZDATA);
+                INSERT INTO ZICCLOUDSYNCINGOBJECT(Z_PK,ZTITLE2,ZPARENT)
+                    VALUES(10,'Root',NULL),(11,'A / B',10),(12,'Other',10);
+                INSERT INTO ZICCLOUDSYNCINGOBJECT(Z_PK,Z_ENT,ZIDENTIFIER,ZFOLDER)
+                    VALUES(1,1,'note',11),(2,1,'other',12);
+                INSERT INTO ZICCLOUDSYNCINGOBJECT(Z_PK,ZIDENTIFIER,ZNOTE,ZTYPEUTI,ZMERGEABLEDATA1,ZMERGEABLEDATA)
+                    VALUES(20,'ink',1,'com.apple.drawing.2',X'',X'1234'),
+                          (21,'stale',1,'com.apple.drawing.2',X'FFFF',NULL);
+                INSERT INTO ZICCLOUDSYNCINGOBJECT(Z_PK,ZIDENTIFIER,ZNOTE,ZTYPEUTI,ZMEDIA)
+                    VALUES(22,'image',1,'public.png',23);
+                INSERT INTO ZICCLOUDSYNCINGOBJECT(Z_PK,ZIDENTIFIER,ZFILENAME,ZGENERATION)
+                    VALUES(23,'image-id','file.png','gen');
+            """)
+            payload = mixed_body([("\ufffc", b"", ("ink", "com.apple.drawing.2")),
+                                  ("\ufffc", b"", ("image", "public.png"))])
+            connection.executemany("INSERT INTO ZICNOTEDATA VALUES(?,?)", [(1, payload), (2, body(["other"]))])
+            connection.commit()
+            connection.execute("BEGIN")
+            with mock.patch.object(exporter, "body_blocks", wraps=exporter.body_blocks) as decode:
+                for selector in ({"note_id": "note"}, {"note_id": "1"}, {"folder": "11"},
+                                 {"folder": "a / b"}, {"folder": "ROOT / A / B"}):
+                    notes = exporter.inventory(connection, **selector)
+                    self.assertEqual([n["id"] for n in notes], [1])
+                self.assertEqual(decode.call_count, 5)
+            summary = exporter.inventory(connection, note_id="note", summary=True)
+            self.assertEqual(summary[0]["drawings"], 1)
+            self.assertEqual(summary[0]["images"], 1)
+            self.assertFalse(any(k.startswith("_") for k in summary[0]))
+            exporter.collect_assets(connection, notes, root)
+            self.assertEqual(len(list(root.glob("*.pkdrawing"))), 1)
+            self.assertFalse(connection.in_transaction)
+            content = exporter.copy_content(SimpleNamespace(store=store), root, notes[0], None)
+            self.assertEqual([Path(block["path"]).read_bytes() for block in content],
+                             [b"\x12\x34", b"original image"])
+
     def test_utf16_text_and_images_keep_original_order_and_style(self):
         blob=mixed_body([("Lead🙂\n",vi(40)+vi(1),None),("\ufffc",b"",("ink","com.apple.drawing.2")),
             ("\nBetween\n",b"",None),("\ufffc",b"",("image","public.png")),("\nEnd",b"",None)])

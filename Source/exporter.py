@@ -16,23 +16,56 @@ import sys
 import tempfile
 import time
 import unicodedata
+import zlib
+from concurrent.futures import ThreadPoolExecutor
 
 DEFAULT_STORE = Path.home() / "Library/Group Containers/group.com.apple.notes"
 DRAWING_UTIS = {"com.apple.paper", "com.apple.drawing", "com.apple.drawing.2"}
+PDF_UTIS = {"com.adobe.pdf", "public.pdf"}
 MAX_BLOB = 256 * 1024 * 1024
 IMAGE_UTIS = {"public.image", "public.png", "public.jpeg", "public.jpg", "public.heic", "public.heif",
               "public.tiff", "public.avif", "public.webp", "com.compuserve.gif", "com.microsoft.bmp"}
+NOTES_ACCESS_ERROR = ("Cannot read Apple Notes. Enable Full Disk Access for Ink Notes Exporter "
+                      "(or Terminal when using the CLI), quit and reopen it, then retry. "
+                      "Notes must be synced to this Mac.")
 
 
 def readonly(path):
     connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
-    connection.execute("PRAGMA query_only=ON")
+    try:
+        connection.execute("PRAGMA query_only=ON")
+    except sqlite3.Error:
+        connection.close()
+        raise
+    return connection
+
+
+def source_reader(path):
+    # SQLite can create WAL and SHM files even with mode=ro. If the database
+    # uses WAL and either sidecar is absent, recover a private copy instead.
+    with path.open("rb") as stream:
+        header = stream.read(20)
+    if 2 in header[18:20] and not all(Path(str(path) + suffix).is_file()
+                                     for suffix in ("-wal", "-shm")):
+        raise sqlite3.OperationalError("Missing WAL sidecar")
+    connection = readonly(path)
+    try:
+        connection.execute("BEGIN")
+        connection.execute("SELECT count(*) FROM sqlite_master").fetchone()
+    except sqlite3.Error:
+        connection.close()
+        raise
     return connection
 
 
 def fingerprint(path):
-    return tuple((p.stat().st_size, p.stat().st_mtime_ns) if p.exists() else None
-                 for p in (path, Path(str(path) + "-wal")))
+    def stamp(p):
+        try:
+            stat = p.stat()
+        except FileNotFoundError:
+            return None
+        return stat.st_ino, stat.st_size, stat.st_mtime_ns
+    return tuple(stamp(Path(str(path) + suffix)) for suffix in ("", "-wal", "-journal"))
 
 
 def snapshot_db(source, destination):
@@ -43,10 +76,7 @@ def snapshot_db(source, destination):
     """
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with contextlib.closing(readonly(source)) as src:
-            src.execute("BEGIN")
-            # Opening can succeed while the first read fails on a missing SHM.
-            src.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        with contextlib.closing(source_reader(source)) as src:
             with contextlib.closing(sqlite3.connect(destination)) as dst:
                 started = time.monotonic()
                 def progress(status, remaining, total):
@@ -60,25 +90,33 @@ def snapshot_db(source, destination):
     except sqlite3.OperationalError:
         if destination.exists():
             destination.unlink()
-    # macOS may forbid creating a SHM file beside a source WAL database. Copy
-    # the stable DB/WAL pair, then let SQLite read/recover only that private copy.
+    # Copy the database and its recovery files, never the transient SHM index.
+    copy_stable_db(source, destination)
+
+
+def copy_stable_db(source, destination):
     for _ in range(3):
         before = fingerprint(source)
-        for suffix in ("", "-wal"):
-            src = Path(str(source) + suffix)
-            dst = Path(str(destination) + suffix)
-            if src.exists():
-                shutil.copyfile(src, dst)
-            elif dst.exists():
-                dst.unlink()
-        if before == fingerprint(source):
+        try:
+            for suffix in ("", "-wal", "-journal"):
+                src = Path(str(source) + suffix)
+                dst = Path(str(destination) + suffix)
+                if src.exists():
+                    shutil.copyfile(src, dst)
+                elif dst.exists():
+                    dst.unlink()
+        except FileNotFoundError:
+            if before != fingerprint(source):
+                continue
+            raise
+        if before[0] is not None and before == fingerprint(source):
             with contextlib.closing(sqlite3.connect(destination)) as copy:
                 if copy.execute("PRAGMA quick_check").fetchone() != ("ok",):
-                    raise RuntimeError("The copied drawing database failed its integrity check.")
+                    raise RuntimeError("The copied database failed its integrity check.")
                 copy.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 copy.execute("PRAGMA journal_mode=DELETE")
             return
-    raise RuntimeError("This drawing is changing during sync. Wait for Notes to finish syncing and retry.")
+    raise RuntimeError("The database is changing during sync. Wait for Notes to finish syncing and retry.")
 
 
 def varint(data, offset):
@@ -139,71 +177,85 @@ def body_note(blob):
 
 def body_attachments(blob):
     """Only attachment references in the current body, never stale DB rows."""
-    note = body_note(blob)
-    result = []
-    for n, w, run in fields(note):
-        if n != 5 or w != 2:
-            continue
-        attachment = first(run, 12)
-        if attachment is not None:
-            identifier, uti = first(attachment, 1), first(attachment, 2)
-            if identifier and uti:
-                result.append((identifier.decode("utf-8"), uti.decode("utf-8")))
+    return attachment_markers(r for n, w, r in fields(body_note(blob)) if n == 5 and w == 2)
+
+
+def attachment_markers(runs):
+    return [decode_marker(attachment) for run in runs
+            if (attachment := first(run, 12)) is not None]
+
+
+def decode_marker(attachment):
+    identifier, uti = first(attachment, 1), first(attachment, 2)
+    if not identifier or not uti:
+        raise ValueError("Malformed attachment marker")
+    return identifier.decode("utf-8"), uti.decode("utf-8")
+
+
+def attributes(data):
+    """Read each style field once, using its first occurrence for each wire type."""
+    result = {}
+    for number, wire, value in fields(data):
+        result.setdefault((number, wire), value)
     return result
 
 
-def scalar(data, number, default=None):
-    return next((v for n, w, v in fields(data) if n == number and w == 0), default)
-
-
-def float_field(data, number, default=None):
-    raw = next((v for n, w, v in fields(data) if n == number and w == 5), None)
+def float_field(values, number, default):
+    raw = values.get((number, 5))
     if raw is None:
         return default
     value = struct.unpack("<f", raw)[0]
     return value if math.isfinite(value) else default
 
 
-def text_style(run):
-    paragraph, font, color = first(run, 2) or b"", first(run, 3) or b"", first(run, 10)
-    style = scalar(paragraph, 1, -1)
-    size = float_field(font, 2, {0:28, 1:22, 2:19}.get(style, 17))
-    hints = scalar(run, 5, scalar(font, 3, 0))
-    result = {"size": size, "bold": bool(hints & 1) or style in (0,1,2), "italic": bool(hints & 2),
-              "underline": scalar(run, 6, 0) == 1, "strike": scalar(run, 7, 0) == 1,
-              "alignment": scalar(paragraph, 2, 0), "indent": scalar(paragraph, 4, 0)}
-    name = first(font,1)
+def text_style(run, summary):
+    paragraph = attributes(run.get((2, 2), b""))
+    style = paragraph.get((1, 0), -1)
+    result = {}
+    if style in (100,101,102,103):
+        result["listStyle"] = style
+        result["indent"] = paragraph.get((4, 0), 0)
+        result["checked"] = attributes(paragraph.get((5, 2), b"")).get((2, 0)) == 1
+    font = attributes(run.get((3, 2), b""))
+    color = attributes(run.get((10, 2), b""))
+    name = font.get((1, 2))
     if name:
         result["fontName"] = name.decode("utf-8")
     elif style == 4:
         result["fontName"] = "Menlo"
-    baseline = scalar(run,8,0)
+    if summary:
+        return result
+    size = float_field(font, 2, {0:28, 1:22, 2:19}.get(style, 17))
+    hints = run.get((5, 0), font.get((3, 0), 0))
+    result.update(size=size, bold=bool(hints & 1) or style in (0,1,2), italic=bool(hints & 2),
+                  underline=run.get((6, 0)) == 1, strike=run.get((7, 0)) == 1,
+                  alignment=paragraph.get((2, 0), 0), indent=paragraph.get((4, 0), 0))
+    baseline = run.get((8, 0), 0)
     if baseline >= 1 << 63:
         baseline -= 1 << 64
     if baseline:
         result["baseline"] = 5 if baseline > 0 else -5
     if color:
         result["color"] = [min(1,max(0,float_field(color,k,1 if k == 4 else 0))) for k in range(1,5)]
-    if style in (100,101,102,103):
-        result["listStyle"] = style
-        result["checked"] = scalar(first(paragraph,5) or b"",2,0) == 1
     return result
 
 
-def body_blocks(blob):
+def body_blocks(blob, *, summary=False):
     """Decode text runs and object markers in UTF-16 order, as Notes stores them."""
     note = body_note(blob)
     text = (first(note, 2) or b"").decode("utf-8")
     runs = [v for n,w,v in fields(note) if n == 5 and w == 2]
     if not runs:
+        if "\ufffc" in text:
+            raise ValueError("An object character has no attachment metadata")
         return [{"kind":"text", "text":text, "spans":[]}] if text.strip() else []
-    if all(scalar(r,1) is None for r in runs):
+    if all(not any(n == 1 and w == 0 for n, w, _ in fields(r)) for r in runs):
         # Old marker-only documents (and compatibility fixtures) have no run
         # lengths. Never guess positions when actual typed text is present.
-        markers = body_attachments(blob)
+        markers = attachment_markers(runs)
         if not text.replace("\ufffc", "").strip():
             return [{"kind":"attachment", "identifier":i, "uti":u} for i,u in markers]
-        if not markers:
+        if not markers and "\ufffc" not in text:
             return [{"kind":"text", "text":text, "spans":[]}]
         raise ValueError("Typed text and attachment positions have no valid run lengths")
     encoded = text.encode("utf-16-le")
@@ -213,6 +265,11 @@ def body_blocks(blob):
     numbers = {}
     def append_text(value, style):
         nonlocal units
+        if not value:
+            return
+        if summary and "listStyle" not in style:
+            chunks.append(value)
+            return
         for part in value.splitlines(keepends=True):
             if style.get("listStyle") and (not chunks or chunks[-1].endswith("\n")) and part.strip():
                 kind = style["listStyle"]
@@ -223,8 +280,11 @@ def body_blocks(blob):
                 else:
                     prefix = {100:"• ",101:"- ",103:"☑ " if style.get("checked") else "☐ "}[kind]
                 part = prefix + part
-            length = len(part.encode("utf-16-le")) // 2
-            chunks.append(part);spans.append(dict(style,start=units,length=length));units += length
+            chunks.append(part)
+            if not summary:
+                length = len(part.encode("utf-16-le")) // 2
+                spans.append(dict(style, start=units, length=length))
+                units += length
     def flush():
         nonlocal units
         value = "".join(chunks)
@@ -232,8 +292,8 @@ def body_blocks(blob):
             # Object separators are laid out as content-block gaps; trim only
             # surrounding newlines, preserving internal spacing and indentation.
             leading = len(value) - len(value.lstrip("\r\n"))
+            end = units - (len(value) - len(value.rstrip("\r\n")))
             value = value.strip("\r\n")
-            end = leading + len(value.encode("utf-16-le")) // 2
             clipped = []
             for span in spans:
                 lo,hi = max(leading,span["start"]),min(end,span["start"]+span["length"])
@@ -241,19 +301,17 @@ def body_blocks(blob):
                     clipped.append(dict(span,start=lo-leading,length=hi-lo))
             blocks.append({"kind":"text", "text":value, "spans":clipped})
         chunks.clear();spans.clear();units=0
-    for run in runs:
-        length = scalar(run,1)
+    for raw_run in runs:
+        run = attributes(raw_run)
+        length = run.get((1, 0))
         if length is None or length < 0 or (offset+length)*2 > len(encoded):
             raise ValueError("Invalid text run length in Notes body")
         value = encoded[offset*2:(offset+length)*2].decode("utf-16-le")
         offset += length
-        attachment = first(run,12)
-        style = text_style(run)
-        if attachment:
-            identifier,uti = first(attachment,1),first(attachment,2)
-            if not identifier or not uti:
-                raise ValueError("Malformed attachment marker")
-            identifier,uti = identifier.decode("utf-8"),uti.decode("utf-8")
+        attachment = run.get((12, 2))
+        style = text_style(run, summary) if value != "\ufffc" else {}
+        if attachment is not None:
+            identifier, uti = decode_marker(attachment)
             if uti.startswith("com.apple.notes.inlinetextattachment"):
                 append_text(value.replace("\ufffc", ""),style)
             else:
@@ -275,24 +333,37 @@ def body_blocks(blob):
 
 
 @contextlib.contextmanager
-def store_copy(store):
-    with tempfile.TemporaryDirectory(prefix="ink-notes-") as folder:
-        root = Path(folder).resolve()
-        os.chmod(root, 0o700)
-        (root / ".ink-export-snapshot").touch(mode=0o600)
-        db = root / "NoteStore.sqlite"
+def open_inventory(store, root):
+    """Pin a read-only SQLite snapshot only while collecting the export plan."""
+    source = store / "NoteStore.sqlite"
+    try:
         try:
-            snapshot_db(store / "NoteStore.sqlite", db)
-        except (OSError, sqlite3.Error) as exc:
-            raise RuntimeError("Cannot read Apple Notes. Enable Full Disk Access for Ink Notes Exporter (or Terminal when using the CLI), quit and reopen it, then retry. Notes must be synced to this Mac.") from exc
-        with contextlib.closing(readonly(db)) as connection:
-            connection.row_factory = sqlite3.Row
-            yield root, connection
+            connection = source_reader(source)
+        except sqlite3.OperationalError:
+            db = root / "NoteStore.sqlite"
+            copy_stable_db(source, db)
+            connection = readonly(db)
+    except (OSError, sqlite3.Error, RuntimeError) as exc:
+        raise RuntimeError(NOTES_ACCESS_ERROR) from exc
+    with contextlib.closing(connection):
+        connection.row_factory = sqlite3.Row
+        try:
+            yield connection
+        except sqlite3.Error as exc:
+            raise RuntimeError(NOTES_ACCESS_ERROR) from exc
 
 
-def inventory(connection):
+def numeric_id(value):
+    if value.isascii() and value.isdecimal() and len(value) <= 19:
+        number = int(value)
+        if number <= (1 << 63) - 1 and str(number) == value:
+            return number
+    return None
+
+
+def inventory(connection, *, note_id=None, folder=None, summary=False):
     columns = {r[1] for r in connection.execute("PRAGMA table_info(ZICCLOUDSYNCINGOBJECT)")}
-    required = {"Z_PK", "Z_ENT", "ZIDENTIFIER", "ZTYPEUTI", "ZNOTE", "ZFOLDER", "ZTITLE1"}
+    required = {"Z_PK", "Z_ENT", "ZIDENTIFIER", "ZTYPEUTI", "ZNOTE", "ZFOLDER", "ZTITLE1", "ZTITLE2"}
     if not required <= columns:
         raise RuntimeError("This Notes database schema is not supported.")
     def col(name, fallback="NULL", alias="n"):
@@ -305,37 +376,116 @@ def inventory(connection):
         where.append("COALESCE(f.ZFOLDERTYPE,0)<>1")
     creation_columns = [col(name) for name in ("ZCREATIONDATE3", "ZCREATIONDATE1", "ZCREATIONDATE") if name in columns]
     created = "COALESCE(" + ",".join(creation_columns + ["NULL"]) + ")" if creation_columns else "NULL"
-    contexts = folder_contexts(connection, columns)
+    contexts = folder_contexts(connection, columns, match=folder)
+    parameters = []
+    if note_id is not None:
+        pk = numeric_id(note_id)
+        if pk is not None:
+            where.append("(n.Z_PK=? OR n.ZIDENTIFIER=?)")
+            parameters.extend([pk, note_id])
+        else:
+            where.append("n.ZIDENTIFIER=?")
+            parameters.append(note_id)
+    if folder is not None:
+        # Keep name/path matches as candidates for numeric names and ambiguous
+        # leaves. Final selection still uses active, decodable notes only.
+        candidates = list(contexts)
+        if len(candidates) < 900:
+            matches = []
+            if candidates:
+                matches.append("n.ZFOLDER IN (%s)" % ",".join("?" for _ in candidates))
+                parameters.extend(candidates)
+            if folder.casefold() == "notes":
+                matches.append("f.ZTITLE2 IS NULL")
+            elif (pk := numeric_id(folder)) is not None:
+                matches.append("n.ZFOLDER=?")
+                parameters.append(pk)
+            if not matches:
+                return []
+            where.append("(" + " OR ".join(matches) + ")")
     query = """SELECT n.Z_PK id, n.ZIDENTIFIER identifier, COALESCE(n.ZTITLE1,'Untitled') title,
         COALESCE(f.ZTITLE2,'Notes') folder, n.ZFOLDER folderId, d.ZDATA body, %s modified, %s created
         FROM ZICCLOUDSYNCINGOBJECT n LEFT JOIN ZICCLOUDSYNCINGOBJECT f ON f.Z_PK=n.ZFOLDER
         LEFT JOIN ZICNOTEDATA d ON d.ZNOTE=n.Z_PK WHERE %s ORDER BY modified DESC,n.Z_PK DESC""" % (col("ZMODIFICATIONDATE1", "0"), created, " AND ".join(where))
-    attachment_rows = connection.execute("SELECT * FROM ZICCLOUDSYNCINGOBJECT WHERE ZTYPEUTI IS NOT NULL" +
-        (" AND COALESCE(ZMARKEDFORDELETION,0)=0" if "ZMARKEDFORDELETION" in columns else "")).fetchall()
-    attachments = {(r["ZNOTE"], r["ZIDENTIFIER"]): r for r in attachment_rows}
-    notes = []
-    for row in connection.execute(query):
+    # Never SELECT * here. Sync objects can contain large unrelated blobs,
+    # including previews and obsolete versions of classic drawings.
+    notes, references = [], {}
+    for row in connection.execute(query, parameters):
         try:
-            markers = body_attachments(row["body"])
-            content = body_blocks(row["body"])
-        except (ValueError, OSError, EOFError):
+            content = body_blocks(row["body"], summary=summary)
+        except (ValueError, OSError, EOFError, zlib.error):
             continue
-        drawings = [attachments[(row["id"], ident)] for ident, uti in markers
-                    if uti in DRAWING_UTIS and (row["id"], ident) in attachments]
-        if content:
-            notes.append({"id": row["id"], "identifier": row["identifier"], "title": row["title"],
-                          "folder": row["folder"], "folderId": row["folderId"],
-                          "folderPath": contexts.get(row["folderId"], row["folder"]),
-                          "created": row["created"] if row["created"] is not None and math.isfinite(row["created"]) else None,
-                          "drawings": len(drawings), "_rows": drawings,
-                          "images":sum(uti in IMAGE_UTIS for _,uti in markers),
-                          "textCharacters":sum(len(b["text"]) for b in content if b["kind"] == "text"),
-                          "_body":content,"_attachments":{i:attachments.get((row["id"],i)) for i,u in markers},
-                          "otherAttachments":sum(uti not in DRAWING_UTIS and uti not in IMAGE_UTIS for _,uti in markers)})
+        if not content:
+            continue
+        markers = [(b["identifier"], b["uti"]) for b in content if b["kind"] == "attachment"]
+        note = {"id": row["id"], "identifier": row["identifier"], "title": row["title"],
+                "folder": row["folder"], "folderId": row["folderId"],
+                "folderPath": contexts.get(row["folderId"], row["folder"]),
+                "created": row["created"] if row["created"] is not None and math.isfinite(row["created"]) else None,
+                "images": sum(uti in IMAGE_UTIS for _, uti in markers),
+                "textCharacters": sum(len(b["text"]) for b in content if b["kind"] == "text"),
+                "otherAttachments": sum(uti not in DRAWING_UTIS and uti not in IMAGE_UTIS for _, uti in markers)}
+        if not summary:
+            note["_body"] = content
+        if markers:
+            references[row["id"]] = markers
+        notes.append(note)
+
+    attachments = {}
+    wanted = {pk: {identifier for identifier, _ in markers} for pk, markers in references.items()}
+    ids = list(references)
+    projection = ["Z_PK", "ZNOTE", "ZIDENTIFIER", "ZTYPEUTI"]
+    if not summary:
+        projection += [col(k) + " AS " + k for k in ("ZMEDIA", "ZSIZEWIDTH", "ZSIZEHEIGHT", "ZURLSTRING")]
+    active = " AND COALESCE(ZMARKEDFORDELETION,0)=0" if "ZMARKEDFORDELETION" in columns else ""
+    for start in range(0, len(ids), 900):
+        batch = ids[start:start+900]
+        sql = "SELECT %s FROM ZICCLOUDSYNCINGOBJECT n WHERE ZTYPEUTI IS NOT NULL AND ZNOTE IN (%s)" % (
+            ",".join(projection), ",".join("?" for _ in batch))
+        for row in connection.execute(sql + active, batch):
+            if row["ZIDENTIFIER"] in wanted.get(row["ZNOTE"], ()):
+                attachments[row["ZNOTE"], row["ZIDENTIFIER"]] = row
+
+    for note in notes:
+        pk = note["id"]
+        markers = references.get(pk, ())
+        rows = {i: attachments.get((pk, i)) for i, _ in markers}
+        drawings = [rows[i] for i, uti in markers if uti in DRAWING_UTIS and rows[i] is not None]
+        note["drawings"] = len(drawings)
+        if not summary:
+            note.update(_rows=drawings, _attachments=rows)
     return notes
 
 
-def folder_contexts(connection, columns):
+def collect_assets(connection, notes, root):
+    """Fetch only selected originals, then release the WAL reader before rendering."""
+    if connection is None:
+        return
+    columns = {r[1] for r in connection.execute("PRAGMA table_info(ZICCLOUDSYNCINGOBJECT)")}
+    blobs = ["NULLIF(" + k + ", X'')" for k in ("ZMERGEABLEDATA1", "ZMERGEABLEDATA") if k in columns]
+    drawing_sql = ("SELECT COALESCE(" + ",".join(blobs + ["NULL"]) +
+                   ") FROM ZICCLOUDSYNCINGOBJECT WHERE Z_PK=?")
+    media = [k for k in ("ZIDENTIFIER", "ZFILENAME", "ZGENERATION1", "ZGENERATION") if k in columns]
+    media_sql = "SELECT " + ",".join(media) + " FROM ZICCLOUDSYNCINGOBJECT WHERE Z_PK=?"
+    for note in notes:
+        for key, row in note["_attachments"].items():
+            if row is None:
+                continue
+            item = dict(row)
+            if row["ZTYPEUTI"] in DRAWING_UTIS and row["ZTYPEUTI"] != "com.apple.paper":
+                blob = connection.execute(drawing_sql, (row["Z_PK"],)).fetchone()[0]
+                if blob and len(blob) <= MAX_BLOB:
+                    path = root / ("drawing-" + str(row["Z_PK"]) + ".pkdrawing")
+                    path.write_bytes(blob)
+                    item["_path"] = path
+                del blob
+            if row["ZMEDIA"]:
+                item["_media"] = connection.execute(media_sql, (row["ZMEDIA"],)).fetchone()
+            note["_attachments"][key] = item
+    connection.rollback()
+
+
+def folder_contexts(connection, columns, *, match=None):
     """Folder identity is its database key, never its possibly duplicated title."""
     parent = "ZPARENT" if "ZPARENT" in columns else "NULL"
     owner = "ZOWNER" if "ZOWNER" in columns else "NULL"
@@ -345,6 +495,7 @@ def folder_contexts(connection, columns):
     name = "COALESCE(" + ",".join(account_columns + ["'Account'"]) + ")"
     accounts = dict(connection.execute("SELECT Z_PK,%s FROM ZICCLOUDSYNCINGOBJECT WHERE Z_ENT=(SELECT Z_ENT FROM Z_PRIMARYKEY WHERE Z_NAME='ICAccount')" % name))
     result = {}
+    target = match.casefold() if match is not None else None
     for pk in folders:
         components, seen, current, account = [], set(), pk, None
         while current in folders and current not in seen and len(seen) < 128:
@@ -355,7 +506,9 @@ def folder_contexts(connection, columns):
             current = row["parent"]
         if account:
             components.append(account)
-        result[pk] = " / ".join(reversed(components))
+        path = " / ".join(reversed(components))
+        if target is None or str(pk) == match or target in (path.casefold(), folders[pk]["ZTITLE2"].casefold()):
+            result[pk] = path
     return result
 
 
@@ -424,6 +577,9 @@ def copy_drawing(store, root, row, index):
                 target.parent.mkdir(parents=True,exist_ok=True)
                 shutil.copyfile(asset,target)
         path = destination
+    elif "_path" in row.keys():
+        path = root / (str(index) + ".pkdrawing")
+        os.link(row["_path"], path)
     else:
         blob = next((row[k] for k in ("ZMERGEABLEDATA1", "ZMERGEABLEDATA") if k in row.keys() and row[k]), None)
         if not blob or len(blob) > MAX_BLOB:
@@ -437,12 +593,14 @@ def copy_drawing(store, root, row, index):
 def copy_media(store, root, row, connection, index):
     if "ZMEDIA" not in row.keys() or not row["ZMEDIA"]:
         raise RuntimeError("An inserted image or PDF has no locally synced media record.")
-    media = connection.execute("SELECT * FROM ZICCLOUDSYNCINGOBJECT WHERE Z_PK=?",(row["ZMEDIA"],)).fetchone()
+    media = row["_media"] if "_media" in row.keys() else None
+    if "_media" not in row.keys() and connection is not None:
+        media = connection.execute("SELECT * FROM ZICCLOUDSYNCINGOBJECT WHERE Z_PK=?", (row["ZMEDIA"],)).fetchone()
     if media is None:
         raise RuntimeError("The inserted media record is missing.")
     identifier = safe_component(media["ZIDENTIFIER"])
     filename = media["ZFILENAME"] if "ZFILENAME" in media.keys() else None
-    if not filename or Path(filename).name != filename or "\\" in filename:
+    if not isinstance(filename, str) or not filename or Path(filename).name != filename or "\\" in filename or "\0" in filename:
         raise RuntimeError("The media filename is missing or invalid.")
     generation = next((media[k] for k in ("ZGENERATION1","ZGENERATION") if k in media.keys() and media[k]),None)
     bases = list((store/"Accounts").glob("*/Media/"+identifier)) + [store/"Media"/identifier]
@@ -474,7 +632,7 @@ def copy_content(args,root,note,connection):
         uti = block["uti"]
         if uti in DRAWING_UTIS:
             result.append(copy_drawing(args.store,root,row,index))
-        elif uti in IMAGE_UTIS or uti in ("com.adobe.pdf","public.pdf"):
+        elif uti in IMAGE_UTIS or uti in PDF_UTIS:
             path = copy_media(args.store,root,row,connection,index)
             result.append({"kind":"image" if uti in IMAGE_UTIS else "pdf","path":str(path),"width":768,"height":0})
         elif uti == "public.url" and "ZURLSTRING" in row.keys() and row["ZURLSTRING"]:
@@ -503,7 +661,7 @@ def render_options(args):
 
 def native_job(args, root, request, filename="rendered.pdf", command="--render"):
     manifest = root / (filename + ".json")
-    manifest.write_text(json.dumps(request), encoding="utf-8")
+    manifest.write_text(json.dumps(request, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     generated = root / filename
     native = Path(args.native).resolve() if args.native else Path(__file__).resolve().parents[1] / "MacOS/InkNotesExporter"
     worker = subprocess.run([str(native), command, str(manifest), str(generated)],
@@ -540,22 +698,27 @@ def commit_pdf(generated, output, overwrite=False):
 
 def export_note(args, root, connection, note=None):
     if note is None:
-        notes = inventory(connection)
+        notes = inventory(connection, note_id=args.note)
         note = next((n for n in notes if str(n["id"]) == args.note or n["identifier"] == args.note), None)
     if note is None:
         raise RuntimeError("No unlocked, active note matches that ID. Use the list command.")
     output = pdf_output(args)
+    collect_assets(connection, [note], root)
     drawings = copy_content(args,root,note,connection)
+    intermediate = getattr(args, "intermediate", False)
     request = {"snapshotRoot": str(root), "title": note["title"], "drawings": drawings,
-               "options": render_options(args)}
+               "options": render_options(args), "folderPart": intermediate}
     report, generated = native_job(args, root, request)
-    commit_pdf(generated, output, args.overwrite)
+    if intermediate:
+        os.replace(generated, output)
+    else:
+        commit_pdf(generated, output, args.overwrite)
     report.update(output=str(output), bytes=output.stat().st_size, drawings=note["drawings"] if "drawings" in note else len(drawings))
     return report
 
 
 def export_folder(args, root, connection):
-    notes = inventory(connection)
+    notes = inventory(connection, folder=args.folder)
     folders = list_folders(notes)
     # Prefer exact numeric identity, then full path, then an unambiguous leaf.
     selected = [f for f in folders if str(f["id"]) == args.folder]
@@ -571,9 +734,10 @@ def export_folder(args, root, connection):
     report = {"output": str(output), "folder": folder, "sort": args.sort,
               "dateAddedBasis": "noteCreationDate", "total": len(notes),
               "succeeded": 0, "failed": 0, "completed": False, "pages": 0, "images":0,"textCharacters":0,"strokes":0,"entries": []}
+    collect_assets(connection, notes, root)
     pdfs = []
-    for index, note in enumerate(notes, 1):
-        entry = {"noteId": note["id"], "title": note["title"], "created": note.get("created")}
+
+    def render(index, note):
         note_pdf = root / ("note-" + str(index) + ".pdf")
         note_root = root / ("note-" + str(index))
         try:
@@ -581,9 +745,25 @@ def export_folder(args, root, connection):
             (note_root / ".ink-export-snapshot").touch(mode=0o600)
             note_args = argparse.Namespace(**vars(args))
             note_args.note, note_args.output, note_args.overwrite = str(note["id"]), str(note_pdf), False
-            result = export_note(note_args, note_root, connection, note=note)
+            note_args.intermediate = True
+            result = export_note(note_args, note_root, None, note=note)
             if args.paper == "continuous" and result["pages"] != 1:
                 raise RuntimeError("Continuous export must produce exactly one page per note.")
+            return note_pdf, result
+        except Exception as exc:
+            raise RuntimeError("Could not export note %r: %s. No combined PDF was saved; any existing PDF was kept." % (note["title"], exc)) from exc
+        finally:
+            if note_root.exists():
+                shutil.rmtree(note_root)
+    # At most two isolated renderers. Consume in sorted order regardless of
+    # completion order, and stop scheduling work after the first failure.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = [pool.submit(render, i + 1, note) for i, note in enumerate(notes[:2])]
+        for i, note in enumerate(notes):
+            note_pdf, result = pending.pop(0).result()
+            if i + 2 < len(notes):
+                pending.append(pool.submit(render, i + 3, notes[i + 2]))
+            entry = {"noteId": note["id"], "title": note["title"], "created": note.get("created")}
             entry.update(pages=result["pages"], strokes=result["strokes"], warnings=result["warnings"],
                          images=result.get("images",0),textCharacters=result.get("textCharacters",0),
                          firstPage=report["pages"] + 1, lastPage=report["pages"] + result["pages"])
@@ -593,13 +773,8 @@ def export_folder(args, root, connection):
             report["textCharacters"] += result.get("textCharacters",0)
             report["succeeded"] += 1
             pdfs.append(str(note_pdf))
-        except Exception as exc:
-            raise RuntimeError("Could not export note %r: %s. No combined PDF was saved; any existing PDF was kept." % (note["title"], exc)) from exc
-        finally:
-            if note_root.exists():
-                shutil.rmtree(note_root)
-        report["entries"].append(entry)
-    request = {"snapshotRoot": str(root), "title": folder["path"], "pdfs": pdfs, "options": render_options(args)}
+            report["entries"].append(entry)
+    request = {"snapshotRoot": str(root), "title": folder["path"], "pdfs": pdfs, "pages": report["pages"], "options": render_options(args)}
     merged, generated = native_job(args, root, request, filename="combined.pdf", command="--merge")
     if merged["pages"] != report["pages"]:
         raise RuntimeError("The combined PDF page count did not match the notes. No PDF was saved.")
@@ -633,15 +808,18 @@ def main():
     args = parser.parse_args()
     try:
         args.store = args.store.resolve()
-        with store_copy(args.store) as (root, connection):
-            if args.command == "list":
-                result = [{k: v for k, v in n.items() if not k.startswith("_")} for n in inventory(connection)]
-            elif args.command == "folders":
-                result = list_folders(inventory(connection))
-            elif args.command == "export-folder":
-                result = export_folder(args, root, connection)
-            else:
-                result = export_note(args, root, connection)
+        with tempfile.TemporaryDirectory(prefix="ink-notes-") as folder:
+            root = Path(folder).resolve()
+            (root / ".ink-export-snapshot").touch(mode=0o600)
+            with open_inventory(args.store, root) as connection:
+                if args.command == "list":
+                    result = inventory(connection, summary=True)
+                elif args.command == "folders":
+                    result = list_folders(inventory(connection, summary=True))
+                elif args.command == "export-folder":
+                    result = export_folder(args, root, connection)
+                else:
+                    result = export_note(args, root, connection)
         print(json.dumps(result))
     except Exception as exc:
         print(str(exc), file=sys.stderr)

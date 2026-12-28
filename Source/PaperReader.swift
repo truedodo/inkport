@@ -38,9 +38,8 @@ func canvasRect(_ r:CGRect)->CanvasRect {CanvasRect(x:r.minX,y:r.minY,width:r.wi
 func renderCanvas(_ markup:PaperMarkup,options:ExportOptions,output:String) async throws -> CanvasReport {
     let bounds=markup.contentsRenderFrame.insetBy(dx:-8,dy:-8)
     guard !bounds.isNull,!bounds.isInfinite,bounds.width>0,bounds.height>0 else {throw ExportFailure(message:"The Paper canvas has no visible content.")}
-    var box=CGRect(origin:.zero,size:bounds.size)
-    let data=NSMutableData()
-    guard let consumer=CGDataConsumer(data:data as CFMutableData),let pdf=CGContext(consumer:consumer,mediaBox:&box,nil) else {throw ExportFailure(message:"Could not render the Paper canvas.")}
+    let writer=try PDFWriter(output,title:"Paper canvas",box:CGRect(origin:.zero,size:bounds.size))
+    let pdf=writer.context
     var warnings=Set<String>(),pending:[PKStroke]=[]
     var fragments:[CanvasFragment]=[],fragment=CanvasFragment(),coverage=CGRect.null
     let paginate=options.paper != "continuous"
@@ -117,8 +116,10 @@ func renderCanvas(_ markup:PaperMarkup,options:ExportOptions,output:String) asyn
     }
     try flushInk()
     finishFragment()
-    pdf.closePDF()
-    try (data as Data).write(to:URL(fileURLWithPath:output),options:.atomic)
+    guard fragments.contains(where:{!$0.breaks.isEmpty}) else {
+        throw ExportFailure(message:"The Paper canvas has no visible marks.")
+    }
+    try writer.finish(pages:fragments.count)
     return CanvasReport(bounds:canvasRect(bounds),fragments:fragments,warnings:warnings.sorted())
 }
 
