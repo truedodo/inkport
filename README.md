@@ -11,21 +11,30 @@ InkPort works entirely locally by reading your Apple Notes library, and unlike t
 ![InkPort previewing a trigonometry note with a hand-drawn unit circle on slate paper](Assets/InkPort-preview.png)
 
 <p align="center">
+  <a href="#features">Features</a> ·
   <a href="#get-started">Get started</a> ·
   <a href="#export-a-pdf">Export a PDF</a> ·
   <a href="#command-line">Command line</a> ·
   <a href="#development">Development</a>
 </p>
 
+## Features
+
+- **Handwriting and drawing** is saved as vectors.
+- **Mixed content** preserves the order of handwriting, selectable text, tables, images and attached PDFs.
+- **Bulk export** allows exporting multiple notes in a folder into a single PDF .
+- **Live preview** shows how your note will look on continuous, A4 or Letter pages with a light or dark background.
+- **Automatic compression** shrinks PDF files when it can, preserving vector strokes.
+
 ## Get started
 
-You need **macOS 14 or later** and Apple's Command Line Tools for Swift and Python 3.
+You need **macOS 14 or later** and Apple’s Command Line Tools. InkPort uses the Python 3 interpreter they provide.
 
 > [!NOTE]
-> Notes with images or text boxes inside modern Paper canvases need **macOS 27** and a build made with the macOS 27 SDK or newer. Older systems can still export typed notes, regular attachments, and supported handwriting.
+> Notes with images or text boxes inside modern Paper canvases need **macOS 27** and a build made with the macOS 27 SDK or newer. Full disk access is required to read the stored apple notes.
 
-1. To install Command Line Tools, run `xcode-select --install` in Terminal and finish installation.
-2. To build via source, run `./build.sh` in Terminal.
+1. Run `xcode-select --install` in Terminal if you need the Command Line Tools.
+2. If you have the [macOS release ZIP](https://github.com/truedodo/inkport/releases), unzip it and move **InkPort.app** to Applications. To build from source, run `./build.sh` in the repository folder.
 3. Open **InkPort.app** and click **Open Full Disk Access**. Add and enable InkPort under **System Settings → Privacy & Security → Full Disk Access**.
 4. Quit and reopen InkPort.
 
@@ -33,7 +42,7 @@ You need **macOS 14 or later** and Apple's Command Line Tools for Swift and Pyth
 
 **One note:** Search or browse the sidebar and select a note, then click **Export PDF** to save it.
 
-**A folder:** Select a folder from **All folders** and click **Export Folder**. 
+**A folder:** Select a folder from **All folders** and click **Export Folder**.
 
 | Choose       | Best for            | Page layout                                           |
 | ------------ | ------------------- | ----------------------------------------------------- |
@@ -90,6 +99,7 @@ Run the build before the full suite so integration tests use the current app. Te
 ./test.sh
 codesign --verify --deep --strict InkPort.app
 ```
+
 
 For Python-only changes, run `/usr/bin/python3 -B -m unittest discover -s Tests -v`. Rebuild before testing the GUI because the app bundles a copy of the Python script.
 
