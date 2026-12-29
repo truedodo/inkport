@@ -3,26 +3,33 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export PYTHONDONTWRITEBYTECODE=1
 /usr/bin/python3 -m unittest discover -s Tests -v
-BUILD="${INK_BUILD_DIR:-${TMPDIR:-/tmp}/ink-notes-exporter-build}"
+BUILD="${INK_BUILD_DIR:-${TMPDIR:-/tmp}/inkport-build}"
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
 mkdir -p "$BUILD/cache"
 export CLANG_MODULE_CACHE_PATH="$BUILD/cache"
 xcrun clang -fobjc-arc -O2 -isysroot "$SDK" -mmacosx-version-min=14.0 \
     -c Source/NotesBridge.m -o "$BUILD/NotesBridge.o"
+# PencilKit stores drawing state using the main bundle identifier.
+cat > "$BUILD/fixtures.plist" <<'PLIST'
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.inknotes.exporter.fixtures</string>
+</dict></plist>
+PLIST
 xcrun swiftc -O -parse-as-library -sdk "$SDK" -target "$(uname -m)-apple-macosx14.0" \
+    -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$BUILD/fixtures.plist" \
     -framework AppKit -framework CoreData -framework PencilKit \
     -import-objc-header Source/NotesBridge.h "$BUILD/NotesBridge.o" \
     Source/DarkColors.swift Source/Renderer.swift Source/MixedContent.swift Tests/Fixtures.swift -o "$BUILD/native-fixtures"
 "$BUILD/native-fixtures" "$BUILD/geometry-fixture"
 echo "Synthetic PDF: $BUILD/geometry-fixture/geometry.pdf"
-APP="$PWD/Ink Notes Exporter.app/Contents/MacOS/InkNotesExporter"
+APP="$PWD/InkPort.app/Contents/MacOS/InkPort"
 if [ -x "$APP" ]; then
     /usr/bin/python3 Tests/bulk_integration.py --native "$APP" --drawing "$BUILD/geometry-fixture/fixture.pkdrawing" --preview-output "$BUILD/combined-folder-fixture.pdf" --mixed-preview-output "$BUILD/mixed-folder-fixture.pdf"
 else
     echo "Build the app with ./build.sh to enable the bulk PDF integration test."
 fi
 
-PAPER_READER="$PWD/Ink Notes Exporter.app/Contents/MacOS/InkPaperReader"
+PAPER_READER="$PWD/InkPort.app/Contents/MacOS/InkPaperReader"
 if [ -x "$PAPER_READER" ] && [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 27 ]; then
     PAPER_FIXTURE="$BUILD/paper-fragment-fixture"
     "$PAPER_READER" --make-fixture "$PAPER_FIXTURE"

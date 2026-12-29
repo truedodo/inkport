@@ -43,6 +43,8 @@ func renderCanvas(_ markup:PaperMarkup,options:ExportOptions,output:String) asyn
     var warnings=Set<String>(),pending:[PKStroke]=[]
     var fragments:[CanvasFragment]=[],fragment=CanvasFragment(),coverage=CGRect.null
     let paginate=options.paper != "continuous"
+    let pageBackground=try hexColor(options.background)
+    let useDarkAppearance=options.ink=="dark" && pageIsDark(pageBackground)
 
     func beginFragment() {
         pdf.beginPDFPage(nil)
@@ -93,7 +95,6 @@ func renderCanvas(_ markup:PaperMarkup,options:ExportOptions,output:String) asyn
         if var shape=element as? ShapeMarkup {
             fragment.textCharacters += shape.attributedText.characters.count
             if options.ink=="dark" {
-                let pageBackground=try hexColor(options.background)
                 let textBackground=shape.fillColor.flatMap{$0.alpha>0.8 ? $0:nil} ?? pageBackground
                 var attributed=shape.attributedText
                 for run in Array(attributed.runs) {
@@ -112,7 +113,7 @@ func renderCanvas(_ markup:PaperMarkup,options:ExportOptions,output:String) asyn
         // painted above as vector outlines, never via PencilKit raster previews.
         var part=PaperMarkup(bounds:markup.bounds)
         part.subelements.append(rendered)
-        await part.draw(in:pdf,frame:markup.bounds,options:RenderingOptions(darkUserInterfaceStyle:options.ink=="dark"))
+        await part.draw(in:pdf,frame:markup.bounds,options:RenderingOptions(darkUserInterfaceStyle:useDarkAppearance))
     }
     try flushInk()
     finishFragment()

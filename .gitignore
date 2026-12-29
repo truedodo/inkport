@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 *.pdf
 *.png
-Ink Notes Exporter.app/
+!Assets/InkPort-preview.png
+InkPort.app/
 
 .DS_Store

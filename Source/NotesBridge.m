@@ -23,7 +23,7 @@ static BOOL InsideCopy(NSURL *url) {
 - (void)ink_read:(NSURL *)url options:(NSFileCoordinatorReadingOptions)options
           error:(NSError **)error byAccessor:(void (^)(NSURL *))accessor {
     if (InsideCopy(url)) { accessor(url); }
-    else if (error) { *error = [NSError errorWithDomain:@"InkExporter" code:1
+    else if (error) { *error = [NSError errorWithDomain:@"InkPort" code:1
         userInfo:@{NSLocalizedDescriptionKey:@"Decoder attempted to read outside its snapshot."}]; }
 }
 @end
@@ -47,31 +47,44 @@ static BOOL InsideCopy(NSURL *url) {
 - (id)paperBundleAssetsSubdirectoryURL { return [self.bundle URLByAppendingPathComponent:@"Assets.bundle"]; }
 - (id)paperCoherenceContextURL { return [self.bundle URLByAppendingPathComponent:@"Context"]; }
 - (id)identifier { return self.bundle.lastPathComponent.stringByDeletingPathExtension; }
-- (id)loggingDescription { return @"InkExporter snapshot attachment"; }
+- (id)loggingDescription { return @"InkPort snapshot attachment"; }
 @end
 
-NSArray *InkReadPaper(NSString *bundlePath, NSString *root, NSError **error) {
+// Both readers need the guarded snapshot and framework, but only the
+// legacy reader needs to decode the attachment through drawingsForAttachment:.
+static BOOL PrepareSnapshot(NSString *bundlePath, NSString *root, NSError **error) {
     snapshotRoot = [NSURL fileURLWithPath:root].URLByResolvingSymlinksInPath.path;
     NSString *marker = [snapshotRoot stringByAppendingPathComponent:@".ink-export-snapshot"];
     NSURL *bundle = [NSURL fileURLWithPath:bundlePath];
     NSString *live = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Group Containers/group.com.apple.notes"];
     if (![NSFileManager.defaultManager fileExistsAtPath:marker] || !InsideCopy(bundle)
         || [snapshotRoot hasPrefix:live] || [snapshotRoot isEqual:@"/"]) {
-        if (error) *error = [NSError errorWithDomain:@"InkExporter" code:2
+        if (error) *error = [NSError errorWithDomain:@"InkPort" code:2
             userInfo:@{NSLocalizedDescriptionKey:@"The decoder accepts only private exporter snapshots."}];
-        return nil;
+        return NO;
     }
     static dispatch_once_t once;
+    static void *library;
     dispatch_once(&once, ^{
+        library = dlopen("/System/Library/PrivateFrameworks/NotesShared.framework/NotesShared", RTLD_LAZY);
         method_exchangeImplementations(
             class_getInstanceMethod(NSFileCoordinator.class, @selector(coordinateReadingItemAtURL:options:error:byAccessor:)),
             class_getInstanceMethod(NSFileCoordinator.class, @selector(ink_read:options:error:byAccessor:)));
     });
+    if (!library && error) {
+        *error = [NSError errorWithDomain:@"InkPort" code:3
+            userInfo:@{NSLocalizedDescriptionKey:@"The Notes framework is unavailable."}];
+    }
+    return library != NULL;
+}
+
+NSArray *InkReadPaper(NSString *bundlePath, NSString *root, NSError **error) {
+    if (!PrepareSnapshot(bundlePath, root, error)) return nil;
     @try {
-        void *lib = dlopen("/System/Library/PrivateFrameworks/NotesShared.framework/NotesShared", RTLD_LAZY);
+        NSURL *bundle = [NSURL fileURLWithPath:bundlePath];
         Class cls = NSClassFromString(@"ICSystemPaperDrawingsHelper");
         SEL selector = sel_registerName("drawingsForAttachment:");
-        if (!lib || !cls || ![cls respondsToSelector:selector]) {
+        if (!cls || ![cls respondsToSelector:selector]) {
             @throw [NSException exceptionWithName:@"UnsupportedNotesVersion"
                 reason:@"This macOS version does not provide the tested Notes Paper reader." userInfo:nil];
         }
@@ -85,18 +98,14 @@ NSArray *InkReadPaper(NSString *bundlePath, NSString *root, NSError **error) {
         }
         return drawings;
     } @catch (NSException *exception) {
-        if (error) *error = [NSError errorWithDomain:@"InkExporter" code:3
+        if (error) *error = [NSError errorWithDomain:@"InkPort" code:3
             userInfo:@{NSLocalizedDescriptionKey:exception.reason ?: @"The native Paper reader failed."}];
         return nil;
     }
 }
 
 void *InkCreatePaperContext(NSString *path, NSString *root, NSError **error) {
-    NSError *probe=nil;
-    // Initializes the copy-only coordinator and loads NotesShared. A Paper
-    // canvas can legitimately contain no ink, so that result is not required.
-    InkReadPaper(path,root,&probe);
-    if (probe && probe.code==2) {if(error)*error=probe;return NULL;}
+    if (!PrepareSnapshot(path, root, error)) return NULL;
     @try {
         Class cls=NSClassFromString(@"NotesShared.ICSystemPaperDocument");
         SEL initializer=sel_registerName("initWithPaperAttachment:");
@@ -111,7 +120,7 @@ void *InkCreatePaperContext(NSString *path, NSString *root, NSError **error) {
         if(!context) @throw [NSException exceptionWithName:@"NoContext" reason:@"Could not create a read context for the copied Paper canvas." userInfo:nil];
         return (__bridge_retained void*)context;
     } @catch(NSException *exception) {
-        if(error)*error=[NSError errorWithDomain:@"InkExporter" code:4 userInfo:@{NSLocalizedDescriptionKey:exception.reason ?: @"The full Paper reader failed."}];
+        if(error)*error=[NSError errorWithDomain:@"InkPort" code:4 userInfo:@{NSLocalizedDescriptionKey:exception.reason ?: @"The full Paper reader failed."}];
         return NULL;
     }
 }

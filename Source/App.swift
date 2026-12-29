@@ -12,12 +12,6 @@ struct NoteItem: Decodable, Identifiable {
     let folderId, drawings, images, textCharacters, otherAttachments: Int
     let created: Double?
 
-    var symbol: String {
-        if drawings > 0 { return "pencil.and.scribble" }
-        if images > 0 { return "photo" }
-        return textCharacters > 0 ? "doc.text" : "paperclip"
-    }
-
     var contentDescription: String {
         var parts = [String]()
         if drawings > 0 { parts.append("Handwriting") }
@@ -32,6 +26,29 @@ struct FolderItem: Identifiable {
     let id: Int
     let name, path: String
     let count: Int
+    let label: String
+
+    static func makeList(_ notes: [NoteItem]) -> [FolderItem] {
+        let groups = Dictionary(grouping: notes, by: \.folderId)
+        let names = Dictionary(grouping: groups.values.map { $0[0] }, by: { $0.folder.lowercased() })
+        let roots = Set(groups.values.compactMap { group -> String? in
+            let note = group[0]
+            return note.folderPath == note.folder ? nil : note.folderPath.components(separatedBy: " / ").first
+        })
+        return groups.map { id, group in
+            let note = group[0]
+            let path = note.folderPath
+            var label = path
+            // A shared account is redundant. Preserve nested breadcrumbs and
+            // enough context to distinguish identical names across accounts.
+            if roots.count == 1, let root = roots.first, path.hasPrefix(root + " / "), path != note.folder {
+                label = String(path.dropFirst(root.count + 3))
+            } else if roots.count > 1, names[note.folder.lowercased()]?.count == 1 {
+                label = note.folder
+            }
+            return FolderItem(id: id, name: note.folder, path: path, count: group.count, label: label)
+        }.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+    }
 }
 
 struct PDFSettings: Equatable {
@@ -48,6 +65,7 @@ struct PDFSettings: Equatable {
 
 struct PreviewRequest: Equatable {
     let note: Int?
+    let folder: Int?
     let settings: PDFSettings
     let generation: Int
 }
@@ -101,6 +119,7 @@ actor PreviewWorker {
     @Published var notes: [NoteItem] = []
     @Published var visible: [NoteItem] = []
     @Published var folders: [FolderItem] = []
+    private(set) var folderLabels: [Int: String] = [:]
     @Published var selected: Int?
     @Published var folderId: Int?
     @Published var sort = "alphabetical"
@@ -120,7 +139,20 @@ actor PreviewWorker {
 
     var chosen: NoteItem? { visible.first { $0.id == selected } }
     var folder: FolderItem? { folders.first { $0.id == folderId } }
-    var request: PreviewRequest { PreviewRequest(note: selected, settings: settings, generation: generation) }
+    var request: PreviewRequest { PreviewRequest(note: selected, folder: folderId, settings: settings, generation: generation) }
+
+    func stepFolder(_ delta: Int) {
+        // All folders occupies index zero.
+        let current = folders.firstIndex { $0.id == folderId }.map { $0 + 1 } ?? 0
+        let next = min(folders.count, max(0, current + delta))
+        folderId = next == 0 ? nil : folders[next - 1].id
+    }
+
+    func stepNote(_ delta: Int) {
+        guard !visible.isEmpty else { return }
+        let current = visible.firstIndex { $0.id == selected } ?? (delta > 0 ? -1 : visible.count)
+        selected = visible[min(visible.count - 1, max(0, current + delta))].id
+    }
 
     func filter() {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -146,9 +178,8 @@ actor PreviewWorker {
             notes = try await Task.detached {
                 try JSONDecoder().decode([NoteItem].self, from: Exporter.run(["list"]))
             }.value
-            folders = Dictionary(grouping: notes, by: \.folderId).map { id, group in
-                FolderItem(id: id, name: group[0].folder, path: group[0].folderPath, count: group.count)
-            }.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+            folders = FolderItem.makeList(notes)
+            folderLabels = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.label) })
             if folder == nil { folderId = nil }
             filter()
             generation += 1
@@ -276,7 +307,7 @@ struct LibraryIssue: View {
                 .font(.system(size: 48, weight: .medium)).foregroundStyle(.orange)
             VStack(spacing: 8) {
                 Text(access ? "Allow access to Apple Notes" : "Couldn’t load notes").font(.title2.bold())
-                Text(access ? "Enable Ink Notes Exporter in Full Disk Access, then quit and reopen the app." : error)
+                Text(access ? "Enable InkPort in Full Disk Access, then quit and reopen the app." : error)
                     .foregroundStyle(.secondary).multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true).frame(maxWidth: 340).textSelection(.enabled)
             }
@@ -293,27 +324,92 @@ struct LibraryIssue: View {
     }
 }
 
+// The arrow handlers live on this control and its popover. The note list,
+// search field and PDF view keep their own native keyboard behavior.
+struct FolderMenu: View {
+    @ObservedObject var model: ExportModel
+    @Binding var open: Bool
+    @FocusState private var browsing: Bool
+    @ViewState<Int?> private var hoveredRow: Int? = nil
+
+    var body: some View {
+        Button { open.toggle() } label: {
+            HStack(spacing: 7) {
+                Image(systemName: "folder.fill").foregroundStyle(.orange)
+                Text(model.folder?.label ?? "All folders").fontWeight(.semibold)
+                    .lineLimit(1).truncationMode(.head)
+                Image(systemName: "chevron.down").font(.caption2.bold()).foregroundStyle(.secondary)
+            }.contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(model.folder?.path ?? "Choose a folder")
+        .accessibilityLabel("Folder")
+        .accessibilityValue(model.folder?.path ?? "All folders")
+        .focusable()
+        .onKeyPress(.upArrow) { model.stepFolder(-1); return .handled }
+        .onKeyPress(.downArrow) { model.stepFolder(1); return .handled }
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 1) {
+                        row(nil)
+                        Divider().padding(.vertical, 4).padding(.horizontal, 8)
+                        ForEach(model.folders) { folder in row(folder) }
+                    }.padding(6)
+                }
+                .frame(width: 258, height: min(348, CGFloat(model.folders.count + 1) * 30 + 22))
+                .focusable().focusEffectDisabled().focused($browsing)
+                .onAppear {
+                    browsing = true
+                    proxy.scrollTo(model.folderId ?? 0, anchor: .center)
+                }
+                .onChange(of: model.folderId) { proxy.scrollTo(model.folderId ?? 0) }
+                .onKeyPress(.upArrow) { model.stepFolder(-1); return .handled }
+                .onKeyPress(.downArrow) { model.stepFolder(1); return .handled }
+                .onKeyPress(.return) { open = false; return .handled }
+                .onKeyPress(.escape) { open = false; return .handled }
+            }
+        }
+    }
+
+    private func row(_ folder: FolderItem?) -> some View {
+        let selected = model.folderId == folder?.id
+        let rowID = folder?.id ?? 0
+        let highlight = selected ? Color.accentColor.opacity(0.17) :
+            (hoveredRow == rowID ? Color.primary.opacity(0.07) : .clear)
+        return Button {
+            model.folderId = folder?.id
+            open = false
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark").font(.caption.bold()).opacity(selected ? 1 : 0)
+                Text(folder?.label ?? "All folders").lineLimit(1).truncationMode(.head)
+                Spacer(minLength: 4)
+                if let folder { Text(folder.count.formatted()).monospacedDigit().foregroundStyle(.secondary) }
+            }
+            .padding(.horizontal, 9).frame(height: 29)
+            .background(highlight, in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).focusable(false).id(rowID)
+        .onHover { inside in
+            if inside { hoveredRow = rowID }
+            else if hoveredRow == rowID { hoveredRow = nil }
+        }
+        .help(folder?.path ?? "All folders")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
 struct NoteSidebar: View {
     @ObservedObject var model: ExportModel
+    @ViewState<Bool> private var folderMenuOpen = false
+    @FocusState private var notesFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Menu {
-                    Picker("Folder", selection: $model.folderId) {
-                        Text("All folders").tag(Optional<Int>.none)
-                        ForEach(model.folders) { folder in
-                            Text("\(folder.path) (\(folder.count))").tag(Optional(folder.id))
-                        }
-                    }.pickerStyle(.inline).labelsHidden()
-                } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: "folder.fill").foregroundStyle(.orange)
-                        Text(model.folder?.name ?? "All folders").fontWeight(.semibold).lineLimit(1)
-                        Image(systemName: "chevron.down").font(.caption2.bold()).foregroundStyle(.secondary)
-                    }
-                }.menuStyle(.borderlessButton).menuIndicator(.hidden)
-                    .help(model.folder?.path ?? "Choose a folder")
+                FolderMenu(model: model, open: $folderMenuOpen)
                 Spacer(minLength: 0)
                 Menu {
                     Picker("Sort by", selection: $model.sort) {
@@ -346,29 +442,41 @@ struct NoteSidebar: View {
             }
             .padding(7).background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
             .padding(.horizontal, 12).padding(.bottom, 8)
-            List(model.visible, selection: $model.selected) { note in
-                HStack(spacing: 10) {
-                    Image(systemName: note.symbol).frame(width: 20)
-                        .accessibilityLabel(note.contentDescription).help(note.contentDescription)
+            ScrollViewReader { proxy in
+                List(model.visible, selection: $model.selected) { note in
                     VStack(alignment: .leading, spacing: 3) {
                         Text(note.title).fontWeight(.medium).lineLimit(1)
                         if model.sort == "date-added", let date = note.created {
                             Text(Date(timeIntervalSinceReferenceDate: date), style: .date)
                                 .font(.caption).foregroundStyle(.secondary)
                         } else if model.folderId == nil {
-                            Text(note.folderPath).lineLimit(1).truncationMode(.head)
-                                .font(.caption).foregroundStyle(.secondary)
+                            Text(model.folderLabels[note.folderId] ?? note.folder).lineLimit(1)
+                                .truncationMode(.head).font(.caption).foregroundStyle(.secondary)
                         }
                     }
-                }.padding(.vertical, 6).tag(note.id)
-            }.listStyle(.sidebar)
+                    .padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle()).tag(note.id).id(note.id)
+                    .help(note.folderPath + " · " + note.contentDescription)
+                    .accessibilityHint(note.contentDescription)
+                }.listStyle(.sidebar)
+                .focused($notesFocused)
+                .onAppear { notesFocused = true }
+                .onChange(of: folderMenuOpen) {
+                    if !folderMenuOpen { notesFocused = true }
+                }
+                .onKeyPress(.upArrow) { model.stepNote(-1); return .handled }
+                .onKeyPress(.downArrow) { model.stepNote(1); return .handled }
+                .onChange(of: model.selected) {
+                    if let id = model.selected { proxy.scrollTo(id) }
+                }
+            }
             if let folder = model.folder {
                 Divider()
                 Button {
                     model.export(wholeFolder: true)
                 } label: {
                     HStack {
-                        Label("Export Folder…", systemImage: "doc.on.doc")
+                        Label("Export Folder", systemImage: "doc.on.doc")
                         Spacer()
                         Text(folder.count.formatted()).monospacedDigit().foregroundStyle(.secondary)
                     }.frame(maxWidth: .infinity).padding(.vertical, 4)
@@ -399,6 +507,7 @@ struct Workspace: View {
                             swatch("Notes dark", "#1C1C1E", Color(red: 28 / 255, green: 28 / 255, blue: 30 / 255))
                             swatch("Black", "#000000", .black)
                             swatch("Slate", "#171F2A", Color(red: 23 / 255, green: 31 / 255, blue: 42 / 255))
+                            swatch("White", "#FFFFFF", .white)
                         }
                         Divider().frame(height: 18)
                         Button {
@@ -408,9 +517,9 @@ struct Workspace: View {
                         }
                         .labelStyle(.iconOnly).buttonStyle(.plain).help("PDF options")
                         .popover(isPresented: $showOptions) {
-                            VStack(alignment: .leading, spacing: 14) {
-                                Toggle("Adapt ink and text for dark pages", isOn: $model.settings.adaptInk)
-                                Toggle("Title and page numbers", isOn: $model.settings.header)
+                            Grid(alignment: .leading, horizontalSpacing: 22, verticalSpacing: 14) {
+                                option("Adapt ink and text colors", isOn: $model.settings.adaptInk)
+                                option("Title and page numbers", isOn: $model.settings.header)
                             }.toggleStyle(.switch).controlSize(.small).padding(18)
                         }
                     }.padding(.horizontal, 20).frame(height: 48)
@@ -444,7 +553,7 @@ struct Workspace: View {
             }
         }
         .frame(minWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
-        .navigationTitle(model.saved?.lastPathComponent ?? model.chosen?.title ?? "Ink Notes Exporter")
+        .navigationTitle(model.saved?.lastPathComponent ?? model.chosen?.title ?? "InkPort")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 if model.showingFolder {
@@ -457,7 +566,10 @@ struct Workspace: View {
                     Button {
                         model.export(wholeFolder: false)
                     } label: {
-                        Label("Export PDF…", systemImage: "square.and.arrow.up").labelStyle(.titleAndIcon)
+                        HStack(spacing: 6) {
+                            Image(systemName: "square.and.arrow.up")
+                            Text("Export PDF").lineLimit(1)
+                        }.fixedSize().frame(minWidth: 104, alignment: .center)
                     }
                     .buttonStyle(.borderedProminent).keyboardShortcut("e", modifiers: [.command, .shift])
                     .disabled(model.chosen == nil || model.progress != nil)
@@ -467,16 +579,23 @@ struct Workspace: View {
         }
     }
 
+    private func option(_ title: String, isOn: Binding<Bool>) -> some View {
+        GridRow {
+            Text(title)
+            Toggle(title, isOn: isOn).labelsHidden()
+        }
+    }
+
     private func swatch(_ name: String, _ hex: String, _ color: Color) -> some View {
         let selected = model.settings.background == hex
         return Button {
             model.settings.background = hex
         } label: {
             Circle().fill(color).frame(width: 19, height: 19)
-                .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 1))
+                .overlay(Circle().stroke((hex == "#FFFFFF" ? Color.black : .white).opacity(0.25), lineWidth: 1))
                 .overlay {
                     if selected {
-                        Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(.white)
+                        Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(hex == "#FFFFFF" ? Color.black : .white)
                     }
                 }
                 .padding(2)
@@ -586,16 +705,20 @@ struct PDFCanvas: View {
     }
 }
 
-struct InkExporterApp: App {
+struct InkPortApp: App {
     var body: some Scene { WindowGroup { MainView() }.defaultSize(width: 1150, height: 800) }
 }
 
 @main struct Program {
     static func main() {
-        if CommandLine.arguments.count == 4 && ["--render", "--merge"].contains(CommandLine.arguments[1]) {
+        if CommandLine.arguments.count == 4 && ["--render", "--merge", "--render-batch"].contains(CommandLine.arguments[1]) {
             do {
                 let data = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]))
-                if CommandLine.arguments[1] == "--merge" {
+                if CommandLine.arguments[1] == "--render-batch" {
+                    let request = try JSONDecoder().decode(BatchRequest.self, from: data)
+                    let report = try renderBatch(request, output: CommandLine.arguments[3])
+                    print(String(decoding: try JSONEncoder().encode(report), as: UTF8.self))
+                } else if CommandLine.arguments[1] == "--merge" {
                     let request = try JSONDecoder().decode(MergeRequest.self, from: data)
                     let report = try mergePDFs(request, output: CommandLine.arguments[3])
                     print(String(data: try JSONEncoder().encode(report), encoding: .utf8)!)
@@ -609,7 +732,7 @@ struct InkExporterApp: App {
                 exit(1)
             }
         } else {
-            InkExporterApp.main()
+            InkPortApp.main()
         }
     }
 }

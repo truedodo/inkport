@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>InkPort</title>
+  <desc>A white digital pencil draws a looping ink stroke that turns into an export arrow.</desc>
+  <defs>
+    <linearGradient id="paper" x2="0" y2="1">
+      <stop stop-color="#ffbf56"/><stop offset="1" stop-color="#ff772d"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#paper)" d="M512 100C708 100 781 98 851 169S924 314 924 512 925 785 854 854 708 924 512 924 238 925 169 854 100 710 100 512 98 239 169 169 316 100 512 100Z"/>
+  <g stroke="#202127" stroke-linejoin="round" stroke-linecap="round">
+    <path fill="none" stroke-width="36" d="M278 608C191 730 265 795 408 696 557 627 586 590 546 590 492 590 414 711 515 745 585 769 699 704 783 627"/>
+    <path fill="none" stroke-width="38" d="M652 630Q728 628 795 613 789 683 776 752"/>
+    <g transform="translate(268 622) rotate(-39) scale(0.96 0.94)" stroke-width="19">
+      <path fill="#fff" d="M-4 0Q-4 -7 7 -11L113 -53Q136 -62 160 -62L621 -62Q659 -62 659 -26L659 26Q659 62 621 62L160 62Q136 62 113 53L7 11Q-4 7 -4 0Z"/>
+      <path fill="#d5dae3" stroke="none" d="M9 2L128 24Q149 29 175 29L618 29Q643 29 649 9L649 27Q649 52 621 52L160 52Q137 52 117 44Z"/>
+      <path fill="#eff1f6" stroke="none" d="M143 -50L622 -52Q645 -52 648 -35L168 -33Q148 -33 124 -30L75 -21 117 -44Z"/>
+      <path fill="none" stroke="#9096a1" stroke-width="7" d="M79 -28Q88 -1 79 28"/>
+    </g>
+  </g>
+</svg>

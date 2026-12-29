@@ -19,13 +19,20 @@ import unicodedata
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 
+# The GUI runs this script inside the signed app bundle.
+if __package__:
+    from .compact import compact_pdf
+else:
+    sys.dont_write_bytecode = True
+    from compact import compact_pdf
+
 DEFAULT_STORE = Path.home() / "Library/Group Containers/group.com.apple.notes"
 DRAWING_UTIS = {"com.apple.paper", "com.apple.drawing", "com.apple.drawing.2"}
 PDF_UTIS = {"com.adobe.pdf", "public.pdf"}
 MAX_BLOB = 256 * 1024 * 1024
 IMAGE_UTIS = {"public.image", "public.png", "public.jpeg", "public.jpg", "public.heic", "public.heif",
               "public.tiff", "public.avif", "public.webp", "com.compuserve.gif", "com.microsoft.bmp"}
-NOTES_ACCESS_ERROR = ("Cannot read Apple Notes. Enable Full Disk Access for Ink Notes Exporter "
+NOTES_ACCESS_ERROR = ("Cannot read Apple Notes. Enable Full Disk Access for InkPort "
                       "(or Terminal when using the CLI), quit and reopen it, then retry. "
                       "Notes must be synced to this Mac.")
 
@@ -173,6 +180,84 @@ def body_note(blob):
     if note is None:
         raise ValueError("Unsupported Notes body structure")
     return note
+
+
+def table_rows(blob):
+    """Resolve the ordered UUIDs and sparse column dictionaries in an ICTable."""
+    def values(data, tag):
+        return [v for n, w, v in fields(data) if n == tag and w == 2]
+
+    def integer(data, tag):
+        for n, w, v in fields(data):
+            if n == tag and w == 0:
+                return v
+        raise ValueError("Missing table index")
+
+    def required(data, tag):
+        value = first(data, tag)
+        if value is None:
+            raise ValueError("Missing table field")
+        return value
+
+    data = body_note(blob)  # Same compressed envelope as a note body.
+    objects, keys, types, uuids = (values(data, n) for n in (3, 4, 5, 6))
+
+    def ref(value):
+        return objects[integer(value, 6)]
+
+    def pairs(dictionary):
+        for pair in values(dictionary, 1):
+            yield ref(required(pair, 1)), ref(required(pair, 2))
+
+    def uuid(entry):
+        prop = required(required(entry, 13), 3)
+        return uuids[integer(required(prop, 2), 2)]
+
+    def axis(entry):
+        ordering = required(required(entry, 16), 1)
+        ids = values(required(ordering, 1), 2)
+        positions = {required(item, 2): i for i, item in enumerate(ids)}
+        if not ids or len(ids) != len(positions):
+            raise ValueError("Invalid table dimensions")
+        # Cells reference stable IDs, while ordering uses position IDs.
+        for position, stable in pairs(required(ordering, 2)):
+            key = uuid(position)
+            if key in positions:
+                positions[uuid(stable)] = positions[key]
+        return len(ids), positions
+
+    root = {}
+    rtl = False
+    for entry in objects:
+        mapping = first(entry, 13)
+        if not mapping:
+            continue
+        kind = types[integer(mapping, 1)]
+        for prop in values(mapping, 3):
+            value = required(prop, 2)
+            if kind == b"com.apple.notes.ICTable":
+                root[keys[integer(prop, 1)]] = value
+            elif first(value, 4) == b"CRTableColumnDirectionRightToLeft":
+                rtl = True
+
+    height, rows = axis(ref(root[b"crRows"]))
+    width, columns = axis(ref(root[b"crColumns"]))
+    if width * height > 250000:
+        raise ValueError("Table exceeds cell limit")
+    result = [[""] * width for _ in range(height)]
+    for col, cells in pairs(required(ref(root[b"cellColumns"]), 6)):
+        x = columns.get(uuid(col))
+        if x is None:  # Deleted columns may remain in the merge history.
+            continue
+        for row, cell in pairs(required(cells, 6)):
+            y = rows.get(uuid(row))
+            if y is None:
+                continue
+            text = required(required(cell, 10), 2).decode("utf-8")
+            if "\ufffc" in text:
+                raise RuntimeError("An attachment inside a table cell cannot be exported.")
+            result[y][width - x - 1 if rtl else x] = text
+    return result
 
 
 def body_attachments(blob):
@@ -472,7 +557,9 @@ def collect_assets(connection, notes, root):
             if row is None:
                 continue
             item = dict(row)
-            if row["ZTYPEUTI"] in DRAWING_UTIS and row["ZTYPEUTI"] != "com.apple.paper":
+            if row["ZTYPEUTI"] == "com.apple.notes.table":
+                item["_table"] = connection.execute(drawing_sql, (row["Z_PK"],)).fetchone()[0]
+            elif row["ZTYPEUTI"] in DRAWING_UTIS and row["ZTYPEUTI"] != "com.apple.paper":
                 blob = connection.execute(drawing_sql, (row["Z_PK"],)).fetchone()[0]
                 if blob and len(blob) <= MAX_BLOB:
                     path = root / ("drawing-" + str(row["Z_PK"]) + ".pkdrawing")
@@ -632,6 +719,14 @@ def copy_content(args,root,note,connection):
         uti = block["uti"]
         if uti in DRAWING_UTIS:
             result.append(copy_drawing(args.store,root,row,index))
+        elif uti == "com.apple.notes.table":
+            if not row.get("_table"):
+                raise RuntimeError("Table data is missing. Open this note in Notes to finish syncing.")
+            try:
+                rows = table_rows(row["_table"])
+            except (ValueError, IndexError, KeyError, OSError, EOFError, zlib.error) as exc:
+                raise RuntimeError("Cannot read this Apple Notes table. Check that it has finished syncing.") from exc
+            result.append({"kind": "table", "rows": rows, "path": "", "width": 768, "height": 0})
         elif uti in IMAGE_UTIS or uti in PDF_UTIS:
             path = copy_media(args.store,root,row,connection,index)
             result.append({"kind":"image" if uti in IMAGE_UTIS else "pdf","path":str(path),"width":768,"height":0})
@@ -663,7 +758,7 @@ def native_job(args, root, request, filename="rendered.pdf", command="--render")
     manifest = root / (filename + ".json")
     manifest.write_text(json.dumps(request, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     generated = root / filename
-    native = Path(args.native).resolve() if args.native else Path(__file__).resolve().parents[1] / "MacOS/InkNotesExporter"
+    native = Path(args.native).resolve() if args.native else Path(__file__).resolve().parents[1] / "MacOS/InkPort"
     worker = subprocess.run([str(native), command, str(manifest), str(generated)],
                             capture_output=True, text=True, timeout=600)
     if worker.returncode:
@@ -683,7 +778,8 @@ def commit_pdf(generated, output, overwrite=False):
     fd, staged = tempfile.mkstemp(prefix=".ink-export-", suffix=".pdf", dir=output.parent)
     try:
         with os.fdopen(fd, "wb") as stream, generated.open("rb") as source:
-            shutil.copyfileobj(source, stream)
+            if not compact_pdf(generated, stream):
+                shutil.copyfileobj(source, stream)
             stream.flush()
             os.fsync(stream.fileno())
         if overwrite:
@@ -696,25 +792,82 @@ def commit_pdf(generated, output, overwrite=False):
             os.unlink(staged)
 
 
-def export_note(args, root, connection, note=None):
-    if note is None:
-        notes = inventory(connection, note_id=args.note)
-        note = next((n for n in notes if str(n["id"]) == args.note or n["identifier"] == args.note), None)
+def note_request(args, root, note, connection):
+    return {"snapshotRoot": str(root), "title": note["title"],
+            "drawings": copy_content(args, root, note, connection), "options": render_options(args)}
+
+
+def export_note(args, root, connection):
+    notes = inventory(connection, note_id=args.note)
+    note = next((n for n in notes if str(n["id"]) == args.note or n["identifier"] == args.note), None)
     if note is None:
         raise RuntimeError("No unlocked, active note matches that ID. Use the list command.")
     output = pdf_output(args)
     collect_assets(connection, [note], root)
-    drawings = copy_content(args,root,note,connection)
-    intermediate = getattr(args, "intermediate", False)
-    request = {"snapshotRoot": str(root), "title": note["title"], "drawings": drawings,
-               "options": render_options(args), "folderPart": intermediate}
+    request = note_request(args, root, note, connection)
     report, generated = native_job(args, root, request)
-    if intermediate:
-        os.replace(generated, output)
-    else:
-        commit_pdf(generated, output, args.overwrite)
-    report.update(output=str(output), bytes=output.stat().st_size, drawings=note["drawings"] if "drawings" in note else len(drawings))
+    commit_pdf(generated, output, args.overwrite)
+    report.update(output=str(output), bytes=output.stat().st_size,
+                  drawings=note.get("drawings", len(request["drawings"])))
     return report
+
+
+def folder_batches(notes):
+    # Text benefits from sharing fonts. Limit staged media and retain parallel
+    # decoding on ink-heavy folders by splitting them into smaller groups.
+    media = any(n.get("drawings") or n.get("images") or n.get("otherAttachments") for n in notes)
+    if not notes:
+        return []
+    limit = 8 if media else 32
+    # Keep the last pair of workers balanced (e.g. 9 notes become 5 + 4).
+    count = (len(notes) + limit - 1) // limit
+    size = (len(notes) + count - 1) // count
+    return [notes[i:i + size] for i in range(0, len(notes), size)]
+
+
+def render_batch(args, root, index, title, notes, direct):
+    # A separate snapshot per note keeps asset names and Paper readers isolated.
+    # Discard each batch's assets as soon as its PDF has been closed.
+    with tempfile.TemporaryDirectory(dir=root, prefix="batch-") as directory:
+        work = Path(directory)
+        requests = []
+        for i, note in enumerate(notes):
+            note_root = work / str(i)
+            note_root.mkdir()
+            (note_root / ".ink-export-snapshot").touch(mode=0o600)
+            try:
+                requests.append(note_request(args, note_root, note, None))
+            except Exception as exc:
+                raise RuntimeError("Could not export note %r: %s" % (note["title"], exc)) from exc
+        request = {"title": title, "notes": requests, "direct": direct}
+        result, generated = native_job(args, work, request, command="--render-batch")
+        entries = result["notes"]
+        if len(entries) != len(notes) or any(entry["pages"] < 1 for entry in entries):
+            raise RuntimeError("The renderer returned an incomplete folder batch.")
+        if args.paper == "continuous" and any(entry["pages"] != 1 for entry in entries):
+            raise RuntimeError("Continuous export must produce exactly one page per note.")
+        if result["pages"] != sum(entry["pages"] for entry in entries):
+            raise RuntimeError("The folder part page count did not match the notes.")
+        part = root / ("part-%d.pdf" % index)
+        os.replace(generated, part)
+        return part, result
+
+
+def ordered_batches(args, root, title, batches, direct):
+    # Bound both queued work and disk usage. Always consume in selection order.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        def submit(i):
+            return pool.submit(render_batch, args, root, i, title, batches[i], direct)
+
+        pending = [submit(i) for i in range(min(2, len(batches)))]
+        for i, batch in enumerate(batches):
+            try:
+                part, result = pending.pop(0).result()
+            except Exception as exc:
+                raise RuntimeError("%s. No combined PDF was saved; any existing PDF was kept." % exc) from exc
+            if i + 2 < len(batches):
+                pending.append(submit(i + 2))
+            yield batch, part, result
 
 
 def export_folder(args, root, connection):
@@ -734,50 +887,37 @@ def export_folder(args, root, connection):
     report = {"output": str(output), "folder": folder, "sort": args.sort,
               "dateAddedBasis": "noteCreationDate", "total": len(notes),
               "succeeded": 0, "failed": 0, "completed": False, "pages": 0, "images":0,"textCharacters":0,"strokes":0,"entries": []}
+    if len(notes) > 5000:
+        raise RuntimeError("This folder exceeds 5,000 pages.")
     collect_assets(connection, notes, root)
-    pdfs = []
-
-    def render(index, note):
-        note_pdf = root / ("note-" + str(index) + ".pdf")
-        note_root = root / ("note-" + str(index))
-        try:
-            note_root.mkdir()
-            (note_root / ".ink-export-snapshot").touch(mode=0o600)
-            note_args = argparse.Namespace(**vars(args))
-            note_args.note, note_args.output, note_args.overwrite = str(note["id"]), str(note_pdf), False
-            note_args.intermediate = True
-            result = export_note(note_args, note_root, None, note=note)
-            if args.paper == "continuous" and result["pages"] != 1:
-                raise RuntimeError("Continuous export must produce exactly one page per note.")
-            return note_pdf, result
-        except Exception as exc:
-            raise RuntimeError("Could not export note %r: %s. No combined PDF was saved; any existing PDF was kept." % (note["title"], exc)) from exc
-        finally:
-            if note_root.exists():
-                shutil.rmtree(note_root)
-    # At most two isolated renderers. Consume in sorted order regardless of
-    # completion order, and stop scheduling work after the first failure.
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        pending = [pool.submit(render, i + 1, note) for i, note in enumerate(notes[:2])]
-        for i, note in enumerate(notes):
-            note_pdf, result = pending.pop(0).result()
-            if i + 2 < len(notes):
-                pending.append(pool.submit(render, i + 3, notes[i + 2]))
-            entry = {"noteId": note["id"], "title": note["title"], "created": note.get("created")}
-            entry.update(pages=result["pages"], strokes=result["strokes"], warnings=result["warnings"],
-                         images=result.get("images",0),textCharacters=result.get("textCharacters",0),
-                         firstPage=report["pages"] + 1, lastPage=report["pages"] + result["pages"])
-            report["pages"] += result["pages"]
-            report["strokes"] += result["strokes"]
-            report["images"] += result.get("images",0)
-            report["textCharacters"] += result.get("textCharacters",0)
+    batches = folder_batches(notes)
+    # Continuous page totals are known upfront. Fixed paper needs a final
+    # numbering pass only when headers are enabled.
+    direct = len(batches) == 1 and (args.paper == "continuous" or args.no_header)
+    paths, counts = [], []
+    for batch, part, result in ordered_batches(args, root, folder["path"], batches, direct):
+        paths.append(str(part))
+        counts.append(result["pages"])
+        for note, entry in zip(batch, result["notes"]):
+            pages = entry["pages"]
+            report["entries"].append({
+                "noteId": note["id"], "title": note["title"], "created": note.get("created"),
+                "pages": pages, "firstPage": report["pages"] + 1, "lastPage": report["pages"] + pages,
+                "strokes": entry["strokes"], "warnings": entry["warnings"],
+                "images": entry.get("images", 0), "textCharacters": entry.get("textCharacters", 0)})
+            for key in ("pages", "strokes", "images", "textCharacters"):
+                report[key] += entry.get(key, 0)
             report["succeeded"] += 1
-            pdfs.append(str(note_pdf))
-            report["entries"].append(entry)
-    request = {"snapshotRoot": str(root), "title": folder["path"], "pdfs": pdfs, "pages": report["pages"], "options": render_options(args)}
-    merged, generated = native_job(args, root, request, filename="combined.pdf", command="--merge")
-    if merged["pages"] != report["pages"]:
-        raise RuntimeError("The combined PDF page count did not match the notes. No PDF was saved.")
+        if report["pages"] > 5000:
+            raise RuntimeError("This folder exceeds 5,000 pages.")
+    if direct:
+        generated = Path(paths[0])
+    else:
+        request = {"snapshotRoot": str(root), "title": folder["path"], "pdfs": paths,
+                   "partPages": counts, "pages": report["pages"], "options": render_options(args)}
+        merged, generated = native_job(args, root, request, filename="combined.pdf", command="--merge")
+        if merged["pages"] != report["pages"]:
+            raise RuntimeError("The combined PDF page count did not match the notes. No PDF was saved.")
     commit_pdf(generated, output, args.overwrite)
     report["completed"] = True
     report["bytes"] = output.stat().st_size
@@ -808,7 +948,7 @@ def main():
     args = parser.parse_args()
     try:
         args.store = args.store.resolve()
-        with tempfile.TemporaryDirectory(prefix="ink-notes-") as folder:
+        with tempfile.TemporaryDirectory(prefix="inkport-") as folder:
             root = Path(folder).resolve()
             (root / ".ink-export-snapshot").touch(mode=0o600)
             with open_inventory(args.store, root) as connection:

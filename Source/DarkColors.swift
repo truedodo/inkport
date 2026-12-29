@@ -16,11 +16,18 @@ struct InkRGB {
     }
 }
 
-// Raise perceptual lightness rather than inverting RGB channels. Keeping the
+// Adjust perceptual lightness while keeping the
 // OKLab hue direction makes dark blue stay blue, dark red stay red, and so on.
-// Chroma is reduced only as needed to keep the lifted color in the sRGB gamut.
+// Reduce chroma only when needed to keep the color in the sRGB gamut.
 func readableInk(_ input:InkRGB,on background:InkRGB,alpha:Double)->InkRGB {
-    guard alpha>0,input.contrast(on:background,alpha:alpha)<4.5 else {return input}
+    // A text contrast target turns golden yellow into brown on white paper.
+    // Preserve colored ink unless it nearly disappears. Evaluate the pigment
+    // before opacity so a translucent highlighter retains its intended hue.
+    let chroma = max(input.r, input.g, input.b) - min(input.r, input.g, input.b)
+    let lightPaperColor = background.luminance >= 0.85 && chroma >= 0.08
+    let target = lightPaperColor ? 1.65 : 4.5
+    let coverage = lightPaperColor ? 1.0 : alpha
+    guard alpha > 0, input.contrast(on: background, alpha: coverage) < target else { return input }
     let r=InkRGB.linear(input.r),g=InkRGB.linear(input.g),b=InkRGB.linear(input.b)
     let l=cbrt(0.4122214708*r+0.5363325363*g+0.0514459929*b)
     let m=cbrt(0.2119034982*r+0.6806995451*g+0.1073969566*b)
@@ -50,19 +57,24 @@ func readableInk(_ input:InkRGB,on background:InkRGB,alpha:Double)->InkRGB {
     var low=0.0,high=1.0,best=candidate(lighten ? 0.99:0.01)
     // Highly translucent ink can remain soft even at maximum lightness. Keep
     // its original opacity; choose the most readable available color instead.
-    if best.contrast(on:background,alpha:alpha)<4.5 {return best}
+    if best.contrast(on:background,alpha:coverage)<target {return best}
     for _ in 0..<20 {
         let amount=(low+high)/2
         let level=lightness+((lighten ? 0.99:0.01)-lightness)*amount
         let c=candidate(level)
-        if c.contrast(on:background,alpha:alpha)>=4.5 {best=c;high=amount}else{low=amount}
+        if c.contrast(on:background,alpha:coverage)>=target {best=c;high=amount}else{low=amount}
     }
     return best
 }
 
+func pageIsDark(_ color: CGColor) -> Bool {
+    guard let c = NSColor(cgColor: color)?.usingColorSpace(.sRGB) else { return true }
+    return InkRGB(r: c.redComponent, g: c.greenComponent, b: c.blueComponent).luminance < 0.35
+}
+
 func resolvedInk(_ color:NSColor,mode:String,opacity:CGFloat,background:CGColor?=nil)->CGColor {
     var resolved=color
-    if mode=="dark",let appearance=NSAppearance(named:.darkAqua) {
+    if mode=="dark",let appearance=NSAppearance(named:(background.map(pageIsDark) ?? true) ? .darkAqua : .aqua) {
         appearance.performAsCurrentDrawingAppearance {resolved=color.usingColorSpace(.sRGB) ?? color}
     }
     let c=resolved.usingColorSpace(.sRGB) ?? .white

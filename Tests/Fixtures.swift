@@ -3,6 +3,69 @@ import PencilKit
 import ImageIO
 import PDFKit
 
+func verifyFolderPages(_ root: URL) throws {
+    var options = ExportOptions()
+    options.background = "#FFFFFF"
+    let background = try hexColor(options.background)
+    precondition(!pageIsDark(background))
+    for color in [NSColor.white, .labelColor, .black] {
+        let adapted = resolvedInk(color, mode: "dark", opacity: 1, background: background)
+        let c = NSColor(cgColor: adapted)!.usingColorSpace(.sRGB)!
+        let rgb = InkRGB(r: c.redComponent, g: c.greenComponent, b: c.blueComponent)
+        precondition(rgb.contrast(on: InkRGB(r: 1, g: 1, b: 1)) >= 4.499)
+    }
+
+    let white = InkRGB(r: 1, g: 1, b: 1)
+    for hex in ["#00A9CE", "#34C759", "#FF9500", "#FF3B30", "#AF52DE", "#007AFF"] {
+        let original = try hexColor(hex)
+        let color = NSColor(cgColor: original)!
+        for opacity in [1.0, 0.35] {
+            let mapped = resolvedInk(color, mode: "dark", opacity: opacity, background: background)
+            let channels = mapped.components!
+            for i in 0..<3 { precondition(abs(channels[i] - original.components![i]) < 0.00001, hex) }
+            precondition(abs(mapped.alpha - opacity) < 0.00001)
+        }
+    }
+    let gold = readableInk(InkRGB(r: 1, g: 0.8, b: 0), on: white, alpha: 1)
+    precondition(gold.r > 0.9 && gold.g > 0.7 && gold.contrast(on: white) >= 1.649)
+    let marker = readableInk(InkRGB(r: 1, g: 0.8, b: 0), on: white, alpha: 0.3)
+    precondition(marker.r == gold.r && marker.g == gold.g && marker.b == gold.b)
+
+    func note(_ index: Int) -> RenderRequest {
+        var input = DrawingInput(path: "", kind: "text", width: 768, height: 0)
+        input.text = "Body \(index)"
+        return RenderRequest(snapshotRoot: root.path, title: "Title \(index)", drawings: [input], options: options)
+    }
+    func check(_ url: URL) {
+        let document = PDFDocument(url: url)!
+        precondition(document.pageCount == 3)
+        for i in 1...3 {
+            let words = document.page(at: i - 1)!.string!.filter { !$0.isWhitespace }
+            precondition(words.contains("Title\(i)") && words.contains("Body\(i)") && words.contains("\(i)/3"),
+                         "Wrong page text: \(words)")
+        }
+    }
+
+    let direct = root.appendingPathComponent("direct-folder.pdf")
+    let request = BatchRequest(title: "Test", notes: (1...3).map(note), direct: true)
+    let report = try renderBatch(request, output: direct.path)
+    precondition(report.notes.map(\.pages) == [1, 1, 1])
+    check(direct)
+    var parts = [String]()
+    for group in [[1, 2], [3]] {
+        let output = root.appendingPathComponent("part-\(parts.count).pdf")
+        let batch = BatchRequest(title: "Test", notes: group.map(note), direct: false)
+        _ = try renderBatch(batch, output: output.path)
+        parts.append(output.path)
+    }
+    let combined = root.appendingPathComponent("merged-folder.pdf")
+    let merge = MergeRequest(snapshotRoot: root.path, title: "Test", pdfs: parts, options: options,
+                             pages: 3, partPages: [2, 1])
+    _ = try mergePDFs(merge, output: combined.path)
+    check(combined)
+    print("Folder fixtures passed: white page contrast, shared text, sorted pages and global footers.")
+}
+
 func verifySelectableText(_ root: URL) throws {
     let lines = (1...125).map { "Lecture \($0)" }
     var input = DrawingInput(path: "", kind: "text", width: 768, height: 0)
@@ -211,6 +274,7 @@ func verifyFlowPagination(_ root:URL,shortInk:DrawingInput) throws {
         try Data().write(to:root.appendingPathComponent(".ink-export-snapshot"))
         try verifyDarkColors(root)
         try verifySelectableText(root)
+        try verifyFolderPages(root)
         try verifyEmbeddedMedia(root)
         // A red taper, neutral line, blue masked line with an erased center,
         // transformed yellow stroke, and a single-point white dot.
@@ -273,6 +337,8 @@ func verifyFlowPagination(_ root:URL,shortInk:DrawingInput) throws {
         precondition(split>145 && split<180,"Page break should choose a gap between lines")
         var error:NSError?
         precondition(InkReadPaper("/not-a-snapshot","/tmp",&error)==nil && error != nil)
+        error = nil
+        precondition(InkCreatePaperContext("/not-a-snapshot","/tmp",&error)==nil && error != nil)
         print("Native fixtures passed: ink geometry, eraser mask, transforms, whitespace pagination, multiple drawings on one note page, very long Continuous notes, vector PDF merging, and copy-only guard.")
     }
     static func strokeVisibleRanges(_ s:PKStroke)->Int {s.maskedPathRanges.count}

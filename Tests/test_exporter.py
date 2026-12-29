@@ -1,4 +1,5 @@
 import gzip
+import sys
 import hashlib
 import importlib.util
 import json
@@ -13,7 +14,54 @@ from types import SimpleNamespace
 SOURCE = Path(__file__).resolve().parents[1] / "Source/exporter.py"
 spec = importlib.util.spec_from_file_location("exporter", SOURCE)
 exporter = importlib.util.module_from_spec(spec)
+sys.path.insert(0, str(SOURCE.parent))
 spec.loader.exec_module(exporter)
+import compact
+sys.path.pop(0)
+
+
+class TableAndCompactTests(unittest.TestCase):
+    def test_table_order_and_blank_cell(self):
+        from bulk_integration import table_fixture
+        self.assertEqual(exporter.table_rows(table_fixture()), [["Course", "Room"], ["Math", ""]])
+
+    def test_path_rounding_preserves_text_and_transforms(self):
+        prefix = b"BT (1.234 5.678 m) Tj ET q 2 0 0 2 0 0 cm 1.234 5.678 m Q "
+        self.assertEqual(compact._reduce(prefix + b"1.234 5.678 l"), prefix + b"1.23 5.68 l")
+
+    def test_compact_quartz_offsets_and_stream_length(self):
+        import io
+        import zlib
+        paths = b"".join(b"%d.12345 5.6789 l " % n for n in range(1000))
+        packed = zlib.compress(paths, 0)
+        data = b"%PDF-1.4\n"
+        page = len(data)
+        data += b"1 0 obj\n<< /Type /Page /Contents 2 0 R >>\nendobj\n"
+        stream = len(data)
+        data += b"2 0 obj\n<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(packed)
+        data += packed + b"\nendstream\nendobj\n"
+        xref = len(data)
+        data += b"xref\n0 3\n0000000000 65535 f \n%010d 00000 n \n%010d 00000 n \n" % (page, stream)
+        data += b"trailer\n<< /Size 3 >>\nstartxref\n%d\n%%%%EOF\n" % xref
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "sample.pdf"
+            source.write_bytes(data)
+            output = io.BytesIO()
+            self.assertTrue(compact.compact_pdf(source, output))
+            result = output.getvalue()
+            offset = int(result.split(b"startxref\n")[1].splitlines()[0])
+            self.assertTrue(result[offset:].startswith(b"xref\n"))
+            length = int(result.split(b"/Length ")[1].split()[0])
+            compressed = result.split(b"\nstream\n")[1].split(b"\nendstream")[0]
+            self.assertEqual(length, len(compressed))
+            self.assertEqual(zlib.decompress(compressed), paths.replace(b".12345", b".12").replace(b".6789", b".68"))
+
+    def test_unsupported_pdf_keeps_original_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            src, dst = (Path(directory) / name for name in ("src.pdf", "dst.pdf"))
+            src.write_bytes(b"%PDF-1.7 unsupported")
+            exporter.commit_pdf(src, dst)
+            self.assertEqual(src.read_bytes(), dst.read_bytes())
 
 
 def vi(n):
@@ -219,17 +267,19 @@ class BulkExportTests(unittest.TestCase):
                                sort=order, native=None, paper="continuous", background="#1C1C1E",
                                ink="dark", margin=32, no_header=False, overwrite=False)
 
-    def render(self, args, note_root, connection, note):
-        self.assertTrue((note_root / ".ink-export-snapshot").is_file())
-        Path(args.output).write_bytes(b"intermediate note PDF")
-        return {"pages": 1, "strokes": 5, "warnings": []}
-
-    def merge(self, args, root, request, filename, command):
-        self.assertEqual(command, "--merge")
-        self.assertEqual(request["pages"], len(request["pdfs"]))
+    def native(self, args, root, request, filename="rendered.pdf", command="--render"):
         generated = root / filename
-        generated.write_bytes(b"combined PDF")
-        return {"pages": len(request["pdfs"])}, generated
+        if command == "--merge":
+            self.assertEqual(request["pages"], sum(request["partPages"]))
+            self.assertEqual(len(request["pdfs"]), len(request["partPages"]))
+            generated.write_bytes(b"combined PDF")
+            return {"pages": request["pages"]}, generated
+        self.assertEqual(command, "--render-batch")
+        for item in request["notes"]:
+            self.assertTrue((Path(item["snapshotRoot"]) / ".ink-export-snapshot").is_file())
+        entries = [{"pages": 1, "strokes": 5, "warnings": []} for _ in request["notes"]]
+        generated.write_text(json.dumps([item["title"] for item in request["notes"]]))
+        return {"pages": len(entries), "notes": entries}, generated
 
     def test_natural_alphabetical_and_creation_date_order(self):
         notes = self.notes()[:3]
@@ -241,34 +291,51 @@ class BulkExportTests(unittest.TestCase):
     def test_folder_identity_and_one_combined_pdf(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with mock.patch.object(exporter, "inventory", return_value=self.notes()), mock.patch.object(exporter, "export_note", side_effect=self.render), mock.patch.object(exporter, "native_job", side_effect=self.merge) as merge:
+            with mock.patch.object(exporter, "inventory", return_value=self.notes()), mock.patch.object(exporter, "native_job", side_effect=self.native) as worker:
                 result = exporter.export_folder(self.args(root), root, None)
             self.assertEqual(result["succeeded"], 3)
             self.assertEqual([e["noteId"] for e in result["entries"]], [3, 2, 1])
             self.assertEqual([(e["firstPage"],e["lastPage"]) for e in result["entries"]], [(1,1),(2,2),(3,3)])
             self.assertTrue(result["completed"])
             self.assertEqual(result["pages"], 3)
-            self.assertEqual((root / "folder.pdf").read_bytes(), b"combined PDF")
-            self.assertEqual(len(merge.call_args.args[2]["pdfs"]), 3)
-            self.assertFalse([p for p in root.glob("note-*") if p.is_dir()])
+            self.assertEqual(json.loads((root / "folder.pdf").read_text()),
+                             [e["title"] for e in result["entries"]])
+            worker.assert_called_once()
+            self.assertTrue(worker.call_args.args[2]["direct"])
+            self.assertFalse(list(root.glob("batch-*")))
             self.assertFalse((root / "Export report.json").exists())
 
     def test_folder_parts_keep_manifest_order(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            notes = self.notes()[:3]
+            notes = [dict(self.notes()[0], id=i, title="Note %d" % i) for i in reversed(range(19))]
             def native(args, work, request, filename="rendered.pdf", command="--render"):
                 if command == "--merge":
-                    self.assertEqual([Path(p).read_text() for p in request["pdfs"]],
-                                     [n["title"] for n in exporter.sorted_notes(notes)])
-                    return self.merge(args, work, request, filename, command)
-                self.assertTrue(request["folderPart"])
-                generated = work / filename
-                generated.write_text(request["title"])
-                return {"pages": 1, "strokes": 0, "warnings": []}, generated
+                    self.assertGreater(len(request["pdfs"]), 1)
+                    titles = [t for path in request["pdfs"] for t in json.loads(Path(path).read_text())]
+                    self.assertEqual(titles, ["Note %d" % i for i in range(19)])
+                else:
+                    self.assertFalse(request["direct"])
+                return self.native(args, work, request, filename, command)
             with mock.patch.object(exporter, "inventory", return_value=notes), \
-                    mock.patch.object(exporter, "native_job", side_effect=native):
-                exporter.export_folder(self.args(root), root, None)
+                    mock.patch.object(exporter, "native_job", side_effect=native) as worker:
+                report = exporter.export_folder(self.args(root), root, None)
+            self.assertEqual(worker.call_args.kwargs["command"], "--merge")
+            self.assertEqual(report["pages"], 19)
+            self.assertEqual(report["strokes"], 95)
+
+    def test_incomplete_batch_is_never_published(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def incomplete(*args, **kwargs):
+                report, path = self.native(*args, **kwargs)
+                report["notes"].pop()
+                return report, path
+            with mock.patch.object(exporter, "inventory", return_value=self.notes()), \
+                    mock.patch.object(exporter, "native_job", side_effect=incomplete):
+                with self.assertRaisesRegex(RuntimeError, "incomplete folder batch"):
+                    exporter.export_folder(self.args(root), root, None)
+            self.assertFalse((root / "folder.pdf").exists())
 
     def test_failed_note_does_not_publish_partial_or_replace_pdf(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -276,11 +343,11 @@ class BulkExportTests(unittest.TestCase):
             args = self.args(root)
             args.overwrite = True
             Path(args.output).write_bytes(b"original PDF")
-            def render(args, note_root, connection, note):
+            def render(args, note_root, note, connection):
                 if note["id"] == 2:
                     raise RuntimeError("unsupported drawing")
-                return self.render(args, note_root, connection, note)
-            with mock.patch.object(exporter, "inventory", return_value=self.notes()), mock.patch.object(exporter, "export_note", side_effect=render), mock.patch.object(exporter, "native_job") as merge:
+                return {}
+            with mock.patch.object(exporter, "inventory", return_value=self.notes()), mock.patch.object(exporter, "note_request", side_effect=render), mock.patch.object(exporter, "native_job") as merge:
                 with self.assertRaisesRegex(RuntimeError, "No combined PDF was saved"):
                     exporter.export_folder(args, root, None)
                 merge.assert_not_called()
@@ -291,7 +358,7 @@ class BulkExportTests(unittest.TestCase):
             root = Path(directory)
             existing = root / "folder.pdf"
             existing.write_bytes(b"original")
-            with mock.patch.object(exporter, "inventory", return_value=self.notes()), mock.patch.object(exporter, "export_note") as render:
+            with mock.patch.object(exporter, "inventory", return_value=self.notes()), mock.patch.object(exporter, "native_job") as render:
                 with self.assertRaisesRegex(RuntimeError, "already exists"):
                     exporter.export_folder(self.args(root), root, None)
                 render.assert_not_called()
@@ -321,7 +388,13 @@ class BulkExportTests(unittest.TestCase):
             args = self.args(root)
             args.overwrite = True
             Path(args.output).write_bytes(b"original PDF")
-            with mock.patch.object(exporter, "inventory", return_value=self.notes()), mock.patch.object(exporter, "export_note", side_effect=self.render), mock.patch.object(exporter, "native_job", side_effect=RuntimeError("merge failed")):
+            args.paper = "letter"
+            def failure(*a, **kw):
+                if kw["command"] == "--merge":
+                    raise RuntimeError("merge failed")
+                return self.native(*a, **kw)
+            with mock.patch.object(exporter, "inventory", return_value=self.notes()), \
+                    mock.patch.object(exporter, "native_job", side_effect=failure):
                 with self.assertRaisesRegex(RuntimeError, "merge failed"):
                     exporter.export_folder(args, root, None)
             self.assertEqual(Path(args.output).read_bytes(), b"original PDF")
@@ -329,12 +402,17 @@ class BulkExportTests(unittest.TestCase):
     def test_wrong_merged_page_count_is_not_committed(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            def wrong_merge(*args, **kwargs):
-                report, generated = self.merge(*args, **kwargs)
-                return {"pages": report["pages"]-1}, generated
-            with mock.patch.object(exporter, "inventory", return_value=self.notes()), mock.patch.object(exporter, "export_note", side_effect=self.render), mock.patch.object(exporter, "native_job", side_effect=wrong_merge):
+            args = self.args(root)
+            args.paper = "a4"
+            def wrong_merge(*a, **kw):
+                report, generated = self.native(*a, **kw)
+                if kw["command"] == "--merge":
+                    report["pages"] -= 1
+                return report, generated
+            with mock.patch.object(exporter, "inventory", return_value=self.notes()), \
+                    mock.patch.object(exporter, "native_job", side_effect=wrong_merge):
                 with self.assertRaisesRegex(RuntimeError, "page count"):
-                    exporter.export_folder(self.args(root), root, None)
+                    exporter.export_folder(args, root, None)
             self.assertFalse((root / "folder.pdf").exists())
 
     def test_folder_paths_keep_account_and_nested_hierarchy(self):

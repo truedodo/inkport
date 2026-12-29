@@ -2,8 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
-BUILD="${INK_BUILD_DIR:-${TMPDIR:-/tmp}/ink-notes-exporter-build}"
-APP="$PWD/Ink Notes Exporter.app"
+BUILD="${INK_BUILD_DIR:-${TMPDIR:-/tmp}/inkport-build}"
+APP="$PWD/InkPort.app"
 mkdir -p "$BUILD/cache" "$APP/Contents/MacOS" "$APP/Contents/Resources"
 export CLANG_MODULE_CACHE_PATH="$BUILD/cache"
 xcrun clang -fobjc-arc -O2 -Wall -isysroot "$SDK" -mmacosx-version-min=14.0 \
@@ -11,7 +11,7 @@ xcrun clang -fobjc-arc -O2 -Wall -isysroot "$SDK" -mmacosx-version-min=14.0 \
 xcrun swiftc -O -parse-as-library -sdk "$SDK" -target "$(uname -m)-apple-macosx14.0" \
     -framework AppKit -framework CoreData -framework PencilKit -framework SwiftUI -framework PDFKit \
     -import-objc-header Source/NotesBridge.h "$BUILD/NotesBridge.o" Source/DarkColors.swift Source/Renderer.swift Source/MixedContent.swift Source/App.swift \
-    -o "$APP/Contents/MacOS/InkNotesExporter"
+    -o "$APP/Contents/MacOS/InkPort"
 SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
 if [ "${SDK_VERSION%%.*}" -ge 27 ]; then
     xcrun swiftc -O -parse-as-library -sdk "$SDK" -target "$(uname -m)-apple-macosx27.0" \
@@ -21,18 +21,21 @@ if [ "${SDK_VERSION%%.*}" -ge 27 ]; then
         Source/DarkColors.swift Source/Renderer.swift Source/MixedContent.swift Source/PaperReader.swift \
         -o "$APP/Contents/MacOS/InkPaperReader"
 fi
-cp Source/exporter.py "$APP/Contents/Resources/exporter.py"
+xcrun swift Assets/BuildIcon.swift Assets/InkPort.svg "$BUILD/InkPort.iconset"
+iconutil -c icns "$BUILD/InkPort.iconset" -o "$APP/Contents/Resources/InkPort.icns"
+cp Source/exporter.py Source/compact.py "$APP/Contents/Resources/"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleExecutable</key><string>InkNotesExporter</string>
+<key>CFBundleExecutable</key><string>InkPort</string>
 <key>CFBundleIdentifier</key><string>local.inknotes.exporter</string>
-<key>CFBundleName</key><string>Ink Notes Exporter</string>
-<key>CFBundleDisplayName</key><string>Ink Notes Exporter</string>
+<key>CFBundleIconFile</key><string>InkPort.icns</string>
+<key>CFBundleName</key><string>InkPort</string>
+<key>CFBundleDisplayName</key><string>InkPort</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>1.5.0</string>
-<key>CFBundleVersion</key><string>9</string>
+<key>CFBundleVersion</key><string>10</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSPrincipalClass</key><string>NSApplication</string>

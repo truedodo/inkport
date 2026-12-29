@@ -21,6 +21,36 @@ def field(number, value):
     return vi(number * 8 + 2) + vi(len(value)) + value
 
 
+def table_fixture():
+    """Two rows with indirect UUIDs, a blank cell and reversed storage order."""
+    def number(tag, value):
+        return bytes([tag * 8, value])
+
+    def prop(key, value):
+        return field(3, number(1, key) + field(2, value))
+
+    def pair(a, b):
+        return field(1, field(1, number(6, a)) + field(2, number(6, b)))
+
+    def axis(start):
+        ids = b"".join(field(2, number(1, i) + field(2, bytes([start+i])*16)) for i in range(2))
+        links = pair(start+4, start+8) + pair(start+5, start+9)
+        return field(16, field(1, field(1, ids) + field(2, links)))
+
+    objects = [
+        field(13, number(1, 0) + b"".join(prop(i, number(6, i+1)) for i in range(3))),
+        axis(0), axis(2), field(6, pair(11, 13) + pair(10, 12)),
+    ]
+    objects.extend(field(13, number(1, 1) + prop(3, number(2, i))) for i in range(8))
+    objects.extend([field(6, pair(9, 15) + pair(8, 14)), field(6, pair(8, 16))])
+    objects.extend(field(10, field(2, text)) for text in [b"Course", b"Math", b"Room"])
+    data = b"".join(field(3, obj) for obj in objects)
+    data += b"".join(field(4, key) for key in [b"crRows", b"crColumns", b"cellColumns", b"UUIDIndex"])
+    data += field(5, b"com.apple.notes.ICTable") + field(5, b"com.apple.CRDT.NSUUID")
+    data += b"".join(field(6, bytes([i])*16) for i in range(8))
+    return gzip.compress(field(2, field(3, data)))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native", required=True, type=Path)
@@ -87,6 +117,17 @@ def main():
         if args.preview_output:
             args.preview_output.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(exports / "alphabetical.pdf", args.preview_output)
+        # Force multiple batches, including one note with two drawings.
+        for pk in range(11, 20):
+            add_note(pk, "Lecture %d" % pk, pk, ink)
+        for paper in ("continuous", "letter"):
+            output = exports / ("batch-" + paper + ".pdf")
+            process = command("export-folder", "--folder", "10", "--paper", paper,
+                              "--background", "#FFFFFF", "--output", str(output))
+            assert process.returncode == 0, process.stderr
+            report = json.loads(process.stdout)
+            assert report["pages"] == 12 and report["strokes"] == 65
+            assert [item["firstPage"] for item in report["entries"]] == list(range(1, 13))
         add_note(4, "Broken drawing", 40, b"invalid PencilKit data")
         existing = exports / "existing.pdf"
         existing.write_bytes(b"original PDF content")
@@ -127,6 +168,21 @@ def main():
         if args.mixed_preview_output:
             args.mixed_preview_output.parent.mkdir(parents=True,exist_ok=True)
             shutil.copyfile(destination,args.mixed_preview_output)
+        # A table-only note must work in preview and in a mixed folder.
+        marker = field(1, b"grid") + field(2, b"com.apple.notes.table")
+        payload = gzip.compress(field(2, field(3, field(2, "\ufffc".encode()) + field(5, field(12, marker)))))
+        c.execute("INSERT INTO ZICCLOUDSYNCINGOBJECT(Z_PK,Z_ENT,ZIDENTIFIER,ZFOLDER,ZTITLE1) VALUES(7,1,'table-note',30,'Table')")
+        c.execute("INSERT INTO ZICNOTEDATA VALUES(7,?)", (payload,))
+        c.execute("INSERT INTO ZICCLOUDSYNCINGOBJECT(Z_PK,ZIDENTIFIER,ZTYPEUTI,ZNOTE,ZMERGEABLEDATA1) VALUES(5001,'grid','com.apple.notes.table',7,?)", (table_fixture(),))
+        c.commit()
+        for action, selector, key, pages in [('export', '--note', '7', 1), ('export-folder', '--folder', '30', 3)]:
+            target = exports / (action + '-table.pdf')
+            process = command(action, selector, key, '--output', str(target))
+            assert process.returncode == 0, process.stderr
+            report = json.loads(process.stdout)
+            assert report['pages'] == pages and report['bytes'] == target.stat().st_size
+            if pages == 1:
+                assert report['textCharacters'] == 14
         c.close()
     print("Combined-folder integration passed: ordering, one Continuous page per note, A4/Letter ranges, atomic failure protection, interleaved typed text/ink/original images, and typed-only notes.")
 

@@ -2,9 +2,8 @@ import AppKit
 import CoreText
 import ImageIO
 
-func prepareText(_ input: DrawingInput, options: ExportOptions) throws -> InkDrawing {
+func prepareText(_ input: DrawingInput, options: ExportOptions, width: CGFloat = 768) throws -> InkDrawing {
     let text = input.text ?? ""
-    let width: CGFloat = 768
     guard !text.isEmpty else { throw ExportFailure(message: "A typed text block is empty.") }
     let paragraph = NSMutableParagraphStyle()
     paragraph.lineSpacing = 3
@@ -79,6 +78,47 @@ func prepareText(_ input: DrawingInput, options: ExportOptions) throws -> InkDra
             textLine: line, ascent: ascent, strokeCount: 0, textCharacters: index == 0 ? characters : 0)
     }
     return InkDrawing(shapes: shapes, bounds: box)
+}
+
+func prepareTable(_ input: DrawingInput, options: ExportOptions) throws -> InkDrawing {
+    let rows = input.rows ?? []
+    guard let columns = rows.map({ $0.count }).max(), columns > 0 else {
+        throw ExportFailure(message: "The table has no cells.")
+    }
+    let columnWidth = max(80, 768 / CGFloat(columns))
+    let width = columnWidth * CGFloat(columns)
+    let background = try hexColor(options.background)
+    let ink = resolvedInk(.black, mode: options.ink, opacity: 1, background: background)
+    let gridColor = ink.copy(alpha: 0.4) ?? ink
+    var shapes: [InkShape] = []
+    var y: CGFloat = 0
+    for row in rows {
+        var height: CGFloat = 40
+        for (column, text) in row.enumerated() where !text.isEmpty {
+            let cell = DrawingInput(path: "", kind: "text", width: 0, height: 0, text: text)
+            let content = try prepareText(cell, options: options, width: columnWidth - 16)
+            height = max(height, content.bounds.height + 12)
+            for var line in content.shapes {
+                line.bounds = line.bounds.offsetBy(dx: CGFloat(column) * columnWidth + 8, dy: y + 6)
+                shapes.append(line)
+            }
+        }
+        let grid = CGMutablePath()
+        for column in 0...columns {
+            let x = min(width - 1, CGFloat(column) * columnWidth)
+            grid.addRect(CGRect(x: x, y: y, width: 1, height: height))
+        }
+        // Keep both edges inside the row so a page cut preserves its border.
+        for edge in [y, y + height - 1] {
+            grid.addRect(CGRect(x: 0, y: edge, width: width, height: 1))
+        }
+        shapes.append(InkShape(
+            path: grid, mask: nil, evenOdd: false, color: gridColor,
+            bounds: CGRect(x: 0, y: y, width: width, height: height),
+            strokeCount: 0, tableRow: true))
+        y += height
+    }
+    return InkDrawing(shapes: shapes, bounds: CGRect(x: 0, y: 0, width: width, height: y))
 }
 
 func prepareImage(_ input: DrawingInput) throws -> InkDrawing {

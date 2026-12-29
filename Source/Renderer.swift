@@ -24,6 +24,7 @@ struct DrawingInput: Codable {
     let height: Double
     var text: String? = nil
     var spans: [TextSpan]? = nil
+    var rows: [[String]]? = nil
 }
 struct ExportOptions: Codable {
     var paper: String = "continuous"
@@ -37,7 +38,15 @@ struct RenderRequest: Codable {
     let title: String
     let drawings: [DrawingInput]
     let options: ExportOptions
-    var folderPart: Bool? = nil
+}
+struct BatchRequest: Codable {
+    let title: String
+    let notes: [RenderRequest]
+    let direct: Bool
+}
+struct BatchReport: Codable {
+    let pages: Int
+    let notes: [ExportReport]
 }
 struct MergeRequest: Codable {
     let snapshotRoot: String
@@ -45,6 +54,7 @@ struct MergeRequest: Codable {
     let pdfs: [String]
     let options: ExportOptions
     var pages: Int? = nil
+    var partPages: [Int]? = nil
 }
 struct MergeReport: Codable { let pages: Int }
 struct ExportReport: Codable {
@@ -76,6 +86,7 @@ struct InkShape {
     var breakBounds: [CGRect]? = nil
     var paintBounds: CGRect? = nil
     var contourRounding: CGFloat = 0
+    var tableRow = false
 }
 struct InkDrawing {
     let shapes: [InkShape]
@@ -129,7 +140,7 @@ final class PDFWriter {
         destination = URL(fileURLWithPath: output)
         temporary = destination.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".tmp")
         var mediaBox = box
-        let metadata = [kCGPDFContextTitle: title, kCGPDFContextCreator: "Ink Notes Exporter"]
+        let metadata = [kCGPDFContextTitle: title, kCGPDFContextCreator: "InkPort"]
         guard let pdf = CGContext(temporary as CFURL, mediaBox: &mediaBox, metadata as CFDictionary) else {
             throw ExportFailure(message: "Could not create a temporary PDF.")
         }
@@ -163,7 +174,7 @@ func mergePDFs(_ request: MergeRequest, output: String) throws -> MergeReport {
         else {
             throw ExportFailure(message: "An intermediate note PDF is missing or invalid.")
         }
-        if request.options.paper == "continuous", document.numberOfPages != 1 {
+        if request.partPages == nil, request.options.paper == "continuous", document.numberOfPages != 1 {
             throw ExportFailure(message: "Continuous folder export requires exactly one page per note.")
         }
         return document
@@ -177,9 +188,15 @@ func mergePDFs(_ request: MergeRequest, output: String) throws -> MergeReport {
     let writer = try PDFWriter(output, title: request.title)
     let pdf = writer.context
     var index = 0
-    for path in request.pdfs {
+    if let counts = request.partPages, counts.count != request.pdfs.count {
+        throw ExportFailure(message: "Unexpected number of folder parts.")
+    }
+    for (part, path) in request.pdfs.enumerated() {
         try autoreleasepool {
             let document = try open(path)
+            if let counts = request.partPages, counts[part] != document.numberOfPages {
+                throw ExportFailure(message: "Unexpected folder part page count.")
+            }
             for i in 1...document.numberOfPages {
                 guard index < count, let page = document.page(at: i) else {
                     throw ExportFailure(message: "Unexpected note PDF page count.")
@@ -198,7 +215,7 @@ func mergePDFs(_ request: MergeRequest, output: String) throws -> MergeReport {
                         pdf.fill(CGRect(x: margin - 2, y: margin - 8, width: 120, height: 14))
                     }
                     vectorCaption(
-                        "\(index) / \(count)", at: CGPoint(x: margin, y: margin - 6), width: 120, size: 8, in: pdf)
+                        "\(index) / \(count)", at: CGPoint(x: margin, y: margin - 6), width: 120, size: 8, background: background, in: pdf)
                 }
                 pdf.endPDFPage()
             }
@@ -209,30 +226,25 @@ func mergePDFs(_ request: MergeRequest, output: String) throws -> MergeReport {
     return MergeReport(pages: count)
 }
 
-func vectorCaption(_ text: String, at origin: CGPoint, width: CGFloat, size: CGFloat, in context: CGContext) {
-    // Outlining caption glyphs avoids viewer-dependent system-font subsetting
-    // across PDF pages. All content remains resolution-independent geometry.
+// Let Quartz share one font subset across a whole folder instead of
+// embedding the same outlined glyphs in every page's content stream.
+func vectorCaption(_ text: String, at origin: CGPoint, width: CGFloat, size: CGFloat,
+                   background: CGColor, in context: CGContext) {
     let font = CTFontCreateWithName("Helvetica" as CFString, size, nil)
-    let attributes = [NSAttributedString.Key(kCTFontAttributeName as String): font]
+    let color = pageIsDark(background)
+        ? CGColor(srgbRed: 0.60, green: 0.62, blue: 0.65, alpha: 1)
+        : CGColor(srgbRed: 0.33, green: 0.35, blue: 0.38, alpha: 1)
+    let attributes: [NSAttributedString.Key: Any] = [
+        .font: font, .foregroundColor: NSColor(cgColor: color) ?? .gray
+    ]
     let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes))
     let token = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: attributes))
     let fitted = CTLineCreateTruncatedLine(line, Double(width), .end, token) ?? line
-    context.setFillColor(CGColor(srgbRed: 0.60, green: 0.62, blue: 0.65, alpha: 1))
-    for run in CTLineGetGlyphRuns(fitted) as! [CTRun] {
-        let n = CTRunGetGlyphCount(run)
-        var glyphs = [CGGlyph](repeating: 0, count: n)
-        var positions = [CGPoint](repeating: .zero, count: n)
-        CTRunGetGlyphs(run, CFRange(location: 0, length: n), &glyphs)
-        CTRunGetPositions(run, CFRange(location: 0, length: n), &positions)
-        let runFont = (CTRunGetAttributes(run) as NSDictionary)[kCTFontAttributeName] as! CTFont
-        for i in 0..<n {
-            if let glyph = CTFontCreatePathForGlyph(runFont, glyphs[i], nil) {
-                var transform = CGAffineTransform(translationX: origin.x + positions[i].x, y: origin.y + positions[i].y)
-                if let translated = glyph.copy(using: &transform) { context.addPath(translated) }
-            }
-        }
-    }
-    context.fillPath()
+    context.saveGState()
+    context.textMatrix = .identity
+    context.textPosition = origin
+    CTLineDraw(fitted, context)
+    context.restoreGState()
 }
 
 func hexColor(_ value: String) throws -> CGColor {
@@ -449,7 +461,10 @@ struct PageBreaks {
     private var occupied: [ClosedRange<CGFloat>] = []
     var bottom: CGFloat? { occupied.last?.upperBound }
 
+    let rows: [CGRect]
+
     init(_ drawing: InkDrawing) {
+        rows = drawing.shapes.filter { $0.tableRow }.map { $0.bounds }
         let marks = drawing.shapes.flatMap { $0.breakBounds ?? [$0.bounds] }.sorted { $0.minY < $1.minY }
         for mark in marks {
             if let last = occupied.last, mark.minY <= last.upperBound {
@@ -461,6 +476,10 @@ struct PageBreaks {
     }
 
     func cut(_ wanted: CGFloat, lower: CGFloat) -> CGFloat {
+        if let row = rows.first(where: { $0.minY < wanted && wanted <= $0.maxY }) {
+            if row.maxY == wanted { return wanted }
+            if row.minY > lower { return row.minY }
+        }
         let start = max(lower, wanted - (wanted - lower) * 0.18)
         var low = 0
         var high = occupied.count
@@ -480,6 +499,44 @@ struct PageBreaks {
 }
 
 func renderPDF(_ request: RenderRequest, output: String) throws -> ExportReport {
+    let writer = try PDFWriter(output, title: request.title)
+    let report = try drawNote(request, in: writer.context)
+    try writer.finish(pages: report.pages)
+    return report
+}
+
+// Only one note's decoded shapes live at a time. Continuous exports know
+// the final page count upfront. Paginated exports add footers during merge.
+func renderBatch(_ batch: BatchRequest, output: String) throws -> BatchReport {
+    guard !batch.notes.isEmpty, batch.notes.count <= 5000,
+          !batch.direct || batch.notes.allSatisfy({ !$0.options.header || $0.options.paper == "continuous" }) else {
+        throw ExportFailure(message: "Invalid folder batch size.")
+    }
+    let writer = try PDFWriter(output, title: batch.title)
+    var reports = [ExportReport]()
+    var pages = 0
+    for request in batch.notes {
+        do {
+            let report = try autoreleasepool {
+                try drawNote(request, in: writer.context, pageOffset: pages,
+                             folderTotal: batch.direct ? batch.notes.count : 0)
+            }
+            guard request.options.paper != "continuous" || report.pages == 1 else {
+                throw ExportFailure(message: "Continuous export requires exactly one page per note.")
+            }
+            pages += report.pages
+            guard pages <= 5000 else { throw ExportFailure(message: "This folder exceeds 5,000 pages.") }
+            reports.append(report)
+        } catch {
+            throw ExportFailure(message: "Could not export note ‘\(request.title)’: \(error.localizedDescription)")
+        }
+    }
+    try writer.finish(pages: pages)
+    return BatchReport(pages: pages, notes: reports)
+}
+
+private func drawNote(_ request: RenderRequest, in pdf: CGContext, pageOffset: Int = 0,
+                      folderTotal: Int? = nil) throws -> ExportReport {
     let options = request.options
     guard ["continuous", "a4", "letter"].contains(options.paper), ["dark", "original"].contains(options.ink),
         options.margin.isFinite, options.margin >= 12, options.margin <= 100
@@ -490,6 +547,10 @@ func renderPDF(_ request: RenderRequest, output: String) throws -> ExportReport 
     var warnings = Set<String>()
     var drawings: [InkDrawing] = []
     for input in request.drawings {
+        if input.kind == "table" {
+            drawings.append(try prepareTable(input, options: options))
+            continue
+        }
         if input.kind == "text" {
             drawings.append(try prepareText(input, options: options))
             continue
@@ -577,8 +638,6 @@ func renderPDF(_ request: RenderRequest, output: String) throws -> ExportReport 
             if pages.count > 5000 { throw ExportFailure(message: "This note would exceed 5,000 pages.") }
         }
     }
-    let writer = try PDFWriter(output, title: request.title)
-    let pdf = writer.context
     // Keep drawing order within each page. A stroke crossing a cut belongs
     // to both pages and is clipped precisely by the page's content rectangle.
     var visible = [[Int]](repeating: [], count: pages.count)
@@ -601,17 +660,17 @@ func renderPDF(_ request: RenderRequest, output: String) throws -> ExportReport 
         pdf.beginPDFPage([kCGPDFContextMediaBox: boxData] as CFDictionary)
         pdf.setFillColor(background)
         pdf.fill(box)
-        // Captions are outlined glyphs, never raster images.
         if options.header {
             if index == 0 {
                 vectorCaption(
                     request.title, at: CGPoint(x: margin, y: page.size.height - margin - 6), width: width - 2 * margin,
-                    size: 9, in: pdf)
+                    size: 9, background: background, in: pdf)
             }
-            if request.folderPart != true {
+            let total = folderTotal ?? pages.count
+            if total > 0 {
                 vectorCaption(
-                    "\(index+1) / \(pages.count)", at: CGPoint(x: margin, y: margin - 6), width: width - 2 * margin,
-                    size: 8, in: pdf)
+                    "\(pageOffset + index + 1) / \(total)", at: CGPoint(x: margin, y: margin - 6), width: width - 2 * margin,
+                    size: 8, background: background, in: pdf)
             }
         }
         pdf.saveGState()
@@ -626,7 +685,6 @@ func renderPDF(_ request: RenderRequest, output: String) throws -> ExportReport 
         pdf.restoreGState()
         pdf.endPDFPage()
     }
-    try writer.finish(pages: pages.count)
     let shapes = drawing.shapes
     let strokes = shapes.reduce(0) { $0 + $1.strokeCount }
     return ExportReport(
@@ -732,7 +790,7 @@ func runWorker(_ process: Process, timeout: TimeInterval? = nil) throws -> (Data
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: deadline)
     }
     defer { deadline.cancel() }
-    let diagnostics = DispatchQueue(label: "local.inknotes.diagnostics")
+    let diagnostics = DispatchQueue(label: "local.inkport.diagnostics")
     // The queue serializes all accesses to this buffer.
     final class Diagnostics: @unchecked Sendable { var data = Data() }
     let buffer = Diagnostics()
