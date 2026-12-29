@@ -2,7 +2,7 @@
   <img src="Assets/InkPort.svg" width="112" alt="InkPort pencil and export arrow">
 </p>
 
-# InkPort
+<h1 align="center">InkPort</h1>
 
 Export an Apple Note or a whole folder to **one PDF** on macOS. Handwriting is saved as vector strokes with native PencilKit and modern Paper canvas support.
 
@@ -10,7 +10,12 @@ InkPort works entirely locally by reading your Apple Notes library, and unlike t
 
 ![InkPort previewing a trigonometry note with a hand-drawn unit circle on slate paper](Assets/InkPort-preview.png)
 
-[Get started](#get-started) · [Export a PDF](#export-a-pdf) · [Command line](#command-line) · [Development](#development)
+<p align="center">
+  <a href="#get-started">Get started</a> ·
+  <a href="#export-a-pdf">Export a PDF</a> ·
+  <a href="#command-line">Command line</a> ·
+  <a href="#development">Development</a>
+</p>
 
 ## Get started
 
